@@ -76,35 +76,68 @@ const crmActionOptions = computed(() => (thread.value?.record_actions || []).map
 
 const activeConv = computed(() => thread.value?.conversation)
 
-async function loadList() {
-  loading.value = true
+async function loadList(silent = false) {
+  if (!silent) loading.value = true
   try {
-    conversations.value =
-      (await call('nudg.widget_api.list_widget_conversations', { status: statusFilter.value })) || []
+    const rows =
+      (await call<WebConversation[]>('nudg.widget_api.list_widget_conversations', { status: statusFilter.value })) || []
+    if (!silent || JSON.stringify(rows) !== JSON.stringify(conversations.value)) conversations.value = rows
   } catch (err) {
-    toast.error(errMsg(err))
+    if (!silent) toast.error(errMsg(err))
   } finally {
     loading.value = false
   }
 }
 
+/** What the agent can see change: new messages, notes, status. Equal means nothing to redraw. */
+function threadSignature(data: typeof thread.value): string {
+  if (!data) return ''
+  const messages = data.messages || []
+  const last = messages[messages.length - 1]
+  return [
+    messages.length,
+    last?.name || '',
+    data.conversation?.status || '',
+    (data as { notes?: unknown[] }).notes?.length || 0,
+    data.conversation?.linked_document || '',
+  ].join('|')
+}
+
+function nearBottom(): boolean {
+  const box = threadBox.value
+  if (!box) return true
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 80
+}
+
 let threadRequest = 0
-async function openThread(name: string) {
+let refreshing = false
+async function openThread(name: string, silent = false) {
+  if (silent && refreshing) return
   const request = ++threadRequest
-  if (selected.value !== name) thread.value = null
+  const switching = selected.value !== name
+  if (switching) thread.value = null
   selected.value = name
+  if (silent) refreshing = true
   try {
     const data = await call<typeof thread.value>('nudg.widget_api.get_widget_thread', { conversation: name })
     if (request !== threadRequest) return
-    thread.value = data
+    const unchanged = !switching && threadSignature(data) === threadSignature(thread.value)
+    const stayAtBottom = switching || nearBottom()
     const row = conversations.value.find((c) => c.name === name)
+    const hadUnread = Boolean(row?.unread_count)
+    if (!unchanged) thread.value = data
     if (row) row.unread_count = 0
-    window.dispatchEvent(new CustomEvent('nudg:channels-updated'))
-    scrollBottom()
+    // Tell the shell only when something it shows (the unread badges) has changed.
+    if (!silent || hadUnread) window.dispatchEvent(new CustomEvent('nudg:channels-updated'))
+    if (!unchanged && stayAtBottom) scrollBottom()
   } catch (err) {
     if (request !== threadRequest) return
-    thread.value = null
-    toast.error(errMsg(err))
+    if (!silent) {
+      thread.value = null
+      toast.error(errMsg(err))
+    }
+  } finally {
+    if (silent) refreshing = false
   }
 }
 
@@ -161,8 +194,8 @@ function formatTime(raw?: string) {
 function onInboxEvent(payload: unknown) {
   const event = payload as { channel?: string; conversation?: string } | null
   if (event?.channel !== 'web_widget') return
-  if (!props.conversationName) void loadList()
-  if (event.conversation && event.conversation === selected.value) void openThread(selected.value)
+  if (!props.conversationName) void loadList(true)
+  if (event.conversation && event.conversation === selected.value) void openThread(selected.value, true)
 }
 
 onMounted(() => {
@@ -172,10 +205,13 @@ onMounted(() => {
     void loadList()
   }
   onDeskEvent('nudg_inbox', onInboxEvent)
+  // Live events do the real work. This is only a safety net for a dropped connection,
+  // so it runs quietly, never while the tab is hidden, and never redraws an unchanged chat.
   timer = setInterval(() => {
-    if (!props.conversationName) void loadList()
-    if (selected.value) void openThread(selected.value)
-  }, 3000)
+    if (document.hidden) return
+    if (!props.conversationName) void loadList(true)
+    if (selected.value) void openThread(selected.value, true)
+  }, 10000)
 })
 
 watch(
@@ -196,7 +232,7 @@ onUnmounted(() => {
   <div class="flex h-full min-w-0 flex-1 overflow-hidden bg-surface-gray-1">
     <aside v-if="!props.conversationName" class="w-80 shrink-0 border-r border-outline-gray-2 bg-surface-base flex flex-col">
       <div class="border-b border-outline-gray-2 p-3">
-        <Select v-model="statusFilter" :options="statusOptions" @update:modelValue="loadList" />
+        <Select v-model="statusFilter" :options="statusOptions" @update:modelValue="() => loadList()" />
       </div>
       <div class="flex-1 overflow-y-auto divide-y divide-outline-gray-1">
         <div v-if="loading && !conversations.length" class="p-4 text-sm text-ink-gray-5">Loading...</div>
@@ -270,6 +306,7 @@ onUnmounted(() => {
           <div
             v-for="m in thread.messages"
             :key="m.name"
+            data-testid="web-message"
             class="flex flex-col max-w-lg"
             :class="m.sent_or_received === 'Sent' ? 'ml-auto items-end' : 'items-start'"
           >
