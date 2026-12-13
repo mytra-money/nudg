@@ -14,6 +14,7 @@ import frappe
 from frappe import _
 from nudg.integrations.connector.factory import get_connector
 from nudg.integrations.whatsapp import adapter
+from nudg.security import publish_account_event
 
 logger = logging.getLogger("nudg.services.campaigns")
 
@@ -188,35 +189,26 @@ def build_template_body_components(variables_raw: Any) -> list[dict[str, Any]] |
 	return [{"type": "body", "parameters": parameters}]
 
 
-def check_recipient_consent(profile: str | None = None, phone_number: str | None = None) -> bool:
-	"""Check if recipient has opted out of WhatsApp messages.
+def check_recipient_consent(
+	profile: str | None = None, phone_number: str | None = None, account: str | None = None
+) -> bool:
+	"""Require affirmative consent for this phone on the sending account."""
+	from nudg.utils.phone import find_matching_profile, phone_match_key
 
-	Returns:
-		bool: True if recipient has consent to send; False if opted-out/blocked.
-	"""
-	# 1. Integration with consent service if available
-	try:
-		from nudg.services import consent
-		if profile and hasattr(consent, "is_contact_opted_out") and consent.is_contact_opted_out(profile):
-			return False
-		if phone_number and hasattr(consent, "is_contact_opted_out") and consent.is_contact_opted_out(phone_number):
-			return False
-	except Exception:
-		pass
-
-	# 2. Check WA Profile
-	if frappe.db.exists("DocType", "WA Profile"):
-		wa_prof = None
-		if profile and frappe.db.exists("WA Profile", profile):
-			wa_prof = profile
-		elif phone_number:
-			wa_prof = frappe.db.get_value("WA Profile", {"phone_number": phone_number}, "name")
-		if wa_prof:
-			prof_status = frappe.db.get_value("WA Profile", wa_prof, "status")
-			if str(prof_status or "").lower() in ("blocked", "opted-out", "opt-out", "unsubscribed"):
-				return False
-
-	return True
+	if not account or not frappe.db.has_column("WA Profile", "consent_status"):
+		return False
+	if not profile:
+		profile = find_matching_profile(phone_number, account)
+	if not profile:
+		return False
+	row = frappe.db.get_value(
+		"WA Profile", {"name": profile, "whatsapp_account": account},
+		["phone_number", "status", "consent_status"], as_dict=True,
+	)
+	return bool(
+		row and row.get("status") == "Active" and row.get("consent_status") == "Opted-In"
+		and (not phone_number or phone_match_key(phone_number) == phone_match_key(row.get("phone_number")))
+	)
 
 
 def run_campaign(name: str, claimed: int = 0) -> dict:
@@ -241,6 +233,10 @@ def run_campaign(name: str, claimed: int = 0) -> dict:
 	template = _campaign_template(doc)
 	if not template:
 		frappe.throw(_("Campaign needs a template."))
+	account = doc.get("whatsapp_account") or doc.get("whatsapp_channel")
+	template_row = frappe.db.get_value("WA Template", template, ["status", "whatsapp_account", "language"], as_dict=True)
+	if not account or not template_row or template_row.status != "Approved" or template_row.whatsapp_account != account:
+		frappe.throw(_("Choose an approved WhatsApp template from the campaign's account."))
 
 	if hasattr(doc, "whatsapp_status"):
 		doc.whatsapp_status = "Running"
@@ -275,9 +271,9 @@ def run_campaign(name: str, claimed: int = 0) -> dict:
 			continue
 
 		# Pre-send compliance check
-		if not check_recipient_consent(getattr(row, "profile", None), getattr(row, "phone_number", None)):
+		if not check_recipient_consent(getattr(row, "profile", None), getattr(row, "phone_number", None), channel):
 			row.status = "Skipped: Opted Out"
-			row.error_message = "Recipient has opted out of WhatsApp communications"
+			row.error_message = "Recipient has no active WhatsApp opt-in for this account"
 			continue
 
 		# Dynamic variable interpolation
@@ -289,7 +285,7 @@ def run_campaign(name: str, claimed: int = 0) -> dict:
 					channel_doc=channel,
 					to=to,
 					template_name=template,
-					language_code="en",
+					language_code=template_row.language or "en",
 					components=components,
 				)
 				row.status = "Sent"
@@ -484,7 +480,8 @@ def update_campaign_recipient_status(
 	# Trigger funnel count recalculation on parent campaign
 	recalculate_campaign_funnel_counts(row_parent)
 
-	frappe.publish_realtime(
+	publish_account_event(
+		frappe.db.get_value("UTM Campaign", row_parent, "whatsapp_account"),
 		"nudg_campaign_updated",
 		{
 			"campaign": row_parent,

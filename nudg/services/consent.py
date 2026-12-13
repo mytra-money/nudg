@@ -13,6 +13,7 @@ import frappe
 from frappe import _
 
 from nudg.integrations.repository.contact_repo import DeskContactRepository
+from nudg.security import publish_account_event
 
 logger = logging.getLogger("nudg.services.consent")
 
@@ -21,7 +22,7 @@ OPT_OUT_KEYWORDS = frozenset({
 	"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "ARRET", "OPTOUT", "BLOCK", "REVOKE"
 })
 OPT_IN_KEYWORDS = frozenset({
-	"START", "UNSTOP", "OPTIN", "SUBSCRIBE", "YES"
+	"START", "UNSTOP", "OPTIN", "SUBSCRIBE"
 })
 
 
@@ -76,7 +77,8 @@ def handle_incoming_consent(
 	DeskContactRepository.update_consent(contact_id, new_status, reason=reason)
 
 	# Realtime event
-	frappe.publish_realtime(
+	publish_account_event(
+		frappe.db.get_value("WA Profile", contact_id, "whatsapp_account"),
 		"nudg_consent_updated",
 		{
 			"contact_id": contact_id,
@@ -103,8 +105,11 @@ def is_contact_opted_out(contact_id: str) -> bool:
 		return False
 
 	if frappe.db.exists("DocType", "WA Profile") and frappe.db.exists("WA Profile", contact_id):
-		status = frappe.db.get_value("WA Profile", contact_id, "status")
-		if str(status or "").lower() in ("blocked", "opted-out", "opt-out", "unsubscribed"):
+		row = frappe.db.get_value("WA Profile", contact_id, ["status", "consent_status"], as_dict=True)
+		if row and (
+			row.get("consent_status") == "Opted-Out"
+			or str(row.get("status") or "").lower() in ("blocked", "opted-out", "opt-out", "unsubscribed")
+		):
 			return True
 
 	return False
@@ -121,7 +126,8 @@ def set_consent_status(
 		frappe.throw(_("Invalid consent status '{0}'. Must be one of {1}.").format(consent_status, valid_statuses))
 
 	DeskContactRepository.update_consent(contact_id, consent_status, reason=reason)
-	frappe.publish_realtime(
+	publish_account_event(
+		frappe.db.get_value("WA Profile", contact_id, "whatsapp_account"),
 		"nudg_consent_updated",
 		{
 			"contact_id": contact_id,

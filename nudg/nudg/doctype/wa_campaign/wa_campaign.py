@@ -12,6 +12,7 @@ from nudg.services.campaign_schedules import end_date_for
 class WACampaign(Document):
 	def validate(self):
 		self._set_account()
+		self._validate_audience_account()
 		self._set_dates()
 		self._load_recipients()
 		self._set_status()
@@ -23,10 +24,9 @@ class WACampaign(Document):
 			if not self.whatsapp_template or not frappe.db.exists("WA Template", self.whatsapp_template):
 				frappe.throw(_("Select a WhatsApp template."))
 			template_account = frappe.db.get_value("WA Template", self.whatsapp_template, "whatsapp_account")
-			if template_account:
-				self.whatsapp_account = template_account
-			if not self.whatsapp_account:
-				frappe.throw(_("Select a WhatsApp account."))
+			if not template_account or (self.whatsapp_account and self.whatsapp_account != template_account):
+				frappe.throw(_("Choose a template from this WhatsApp account."), frappe.PermissionError)
+			self.whatsapp_account = template_account
 			self.campaign = None
 			return
 		if not self.campaign:
@@ -36,11 +36,21 @@ class WACampaign(Document):
 		self.whatsapp_account = frappe.db.get_value("UTM Campaign", self.campaign, "whatsapp_account")
 		self.whatsapp_template = None
 
+	def _validate_audience_account(self) -> None:
+		from nudg.security import get_user_wa_accounts
+
+		if not self.whatsapp_account or self.whatsapp_account not in get_user_wa_accounts():
+			frappe.throw(_("You cannot schedule messages for this WhatsApp account."), frappe.PermissionError)
+		if self.recipient_type in ("WA Profile", "WA Recipient List") and self.recipient:
+			account = frappe.db.get_value(self.recipient_type, self.recipient, "whatsapp_account")
+			if account != self.whatsapp_account:
+				frappe.throw(_("Choose recipients from this WhatsApp account."), frappe.PermissionError)
+
 	def _set_dates(self):
 		"""End date is calculated the same way as an Email Campaign."""
 		if not self.start_date:
 			frappe.throw(_("Start Date is required."))
-		if not self.trigger_time:
+		if self.trigger_time in (None, ""):
 			frappe.throw(_("Trigger Time is required."))
 		previous = self.get_doc_before_save()
 		start_changed = previous is None or str(getattr(previous, "start_date", "") or "") != str(self.start_date)
@@ -79,7 +89,7 @@ class WACampaign(Document):
 			frappe.throw(_("This profile or recipient list has no phone numbers."))
 		merged, edits = apply_unsubscribe(rows, submitted, remembered_unsubscribed(self.name), previous_rows)
 		for phone, flag in edits:
-			set_audience_unsubscribed(phone, flag)
+			set_audience_unsubscribed(phone, flag, self.whatsapp_account)
 		self.set("recipients", [])
 		for row in merged:
 			self.append("recipients", row)

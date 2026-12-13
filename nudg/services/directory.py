@@ -39,11 +39,14 @@ def list_profiles(account: str | None = None, query: str | None = None) -> list[
 	account_name = (account or "").strip()
 	if account_name:
 		filters["whatsapp_account"] = account_name
+	fields = ["name", "profile_name", "phone_number", "whatsapp_account", "status"]
+	if frappe.db.has_column("WA Profile", "consent_status"):
+		fields.append("consent_status")
 	rows = _get_list(
 		"WA Profile",
 		filters=filters,
 		or_filters=_search_filters(("profile_name", "phone_number", "name"), query),
-		fields=["name", "profile_name", "phone_number", "whatsapp_account", "status"],
+		fields=fields,
 	)
 	return [_profile_from_row(row) for row in rows]
 
@@ -77,6 +80,8 @@ def save_profile(
 			frappe.throw(_("Contact not found."))
 		doc = frappe.get_doc("WA Profile", record)
 		frappe.has_permission("WA Profile", "write", doc=doc, throw=True)
+		if doc.whatsapp_account != account_name:
+			frappe.throw(_("A WhatsApp conversation cannot be moved to another account."), frappe.PermissionError)
 		other = find_matching_profile(phone, account_name)
 		if other and other != doc.name:
 			frappe.throw(_("A contact with this number already exists on this WhatsApp account."))
@@ -130,7 +135,7 @@ def list_recipient_lists(account: str | None = None, query: str | None = None) -
 		rows = [
 			row
 			for row in rows
-			if not row.get("whatsapp_account") or row.get("whatsapp_account") == account_name
+			if row.get("whatsapp_account") == account_name
 		]
 	counts = _recipient_counts([row.get("name") for row in rows if row.get("name")])
 	result = []
@@ -161,7 +166,7 @@ def save_recipient_list(
 	title = (list_name or "").strip()
 	if not title:
 		frappe.throw(_("Enter a list name."))
-	account_name = _assert_account(whatsapp_account, required=False)
+	account_name = _assert_account(whatsapp_account, required=True)
 	rows = _recipient_payload(recipients)
 	record = (name or "").strip()
 	created = False
@@ -178,6 +183,8 @@ def save_recipient_list(
 		created = True
 	previous = {}
 	if not created:
+		if doc.whatsapp_account and doc.whatsapp_account != account_name:
+			frappe.throw(_("A recipient list cannot be moved to another WhatsApp account."), frappe.PermissionError)
 		for row in doc.recipients or []:
 			previous[normalize_mobile_no(row.mobile_number)] = row.recipient_data
 	doc.list_name = title
@@ -278,6 +285,8 @@ def add_profile_to_recipient_list(profile_name: str, recipient_list_name: str) -
 	frappe.has_permission("WA Profile", "read", doc=profile, throw=True)
 	doc = frappe.get_doc("WA Recipient List", list_id)
 	frappe.has_permission("WA Recipient List", "write", doc=doc, throw=True)
+	if not doc.whatsapp_account or doc.whatsapp_account != profile.whatsapp_account:
+		frappe.throw(_("This contact and list must use the same WhatsApp account."), frappe.PermissionError)
 
 	phone = profile_phone(profile.phone_number)
 	_require_phone(phone)
@@ -313,6 +322,8 @@ def remove_profile_from_recipient_list(profile_name: str, recipient_list_name: s
 	frappe.has_permission("WA Profile", "read", doc=profile, throw=True)
 	doc = frappe.get_doc("WA Recipient List", list_id)
 	frappe.has_permission("WA Recipient List", "write", doc=doc, throw=True)
+	if not doc.whatsapp_account or doc.whatsapp_account != profile.whatsapp_account:
+		frappe.throw(_("This contact and list must use the same WhatsApp account."), frappe.PermissionError)
 
 	target_norm = normalize_mobile_no(profile.phone_number)
 	remaining = [
@@ -405,9 +416,9 @@ def profile_phone(number: str | None) -> str:
 	if not raw:
 		return ""
 	try:
-		from whatsapp.whatsapp.doctype.wa_profile.wa_profile import normalize_phone
+		from nudg.integrations.whatsapp.adapter import normalize_phone_number
 
-		normalized = normalize_phone(raw)
+		normalized = normalize_phone_number(raw)
 		if normalized:
 			return normalized
 	except Exception:
@@ -490,6 +501,7 @@ def _profile_from_row(row: dict) -> dict:
 		"phone_number": row.get("phone_number") or "",
 		"whatsapp_account": row.get("whatsapp_account") or "",
 		"status": row.get("status") or "Active",
+		"consent_status": row.get("consent_status") or "Pending",
 	}
 
 
@@ -501,6 +513,7 @@ def _profile_from_doc(doc) -> dict:
 			"phone_number": doc.phone_number,
 			"whatsapp_account": doc.whatsapp_account,
 			"status": doc.status,
+			"consent_status": doc.get("consent_status"),
 		}
 	)
 

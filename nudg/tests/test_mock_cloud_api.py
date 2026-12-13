@@ -498,57 +498,38 @@ class TestInboundWebhookMocked(unittest.TestCase):
 		if signature is None and use_valid_sig:
 			signature = MockWhatsAppCloudApi.compute_hub_signature(raw_bytes, self.app_secret)
 		self.mock_request.get_data.return_value = raw_bytes
+		self.mock_request.get_data.side_effect = lambda *, as_text=False: raw_bytes.decode() if as_text else raw_bytes
 		return raw_bytes, signature
 
-	def test_webhook_hmac_signature_validation_success(self):
-		"""POST with valid HMAC-SHA256 signature passes verification."""
-		payload = MockWhatsAppCloudApi.generate_text_webhook("100200300", "15551234567", "Hello")
-		raw_bytes, signature = self._setup_webhook_request(payload)
 
-		with patch("frappe.get_request_header", return_value=signature):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.app_secret):
-					with patch.object(webhook, "_process_messages_field") as mock_proc:
-						resp = webhook.handler()
-						self.assertEqual(resp, "ok")
-						mock_proc.assert_called_once()
+	def test_webhook_hmac_signature_validation_success(self):
+		payload = MockWhatsAppCloudApi.generate_text_webhook("100200300", "15551234567", "Hello")
+		_, signature = self._setup_webhook_request(payload)
+		self.mock_db.get_single_value.return_value = self.app_secret
+		with patch("frappe.get_request_header", return_value=signature), \
+			patch("whatsapp.whatsapp.webhook._handle_messages") as official:
+			self.assertEqual(webhook.handler(), "ok")
+		official.assert_called_once_with(payload["entry"][0]["changes"][0]["value"])
+
 
 	def test_webhook_hmac_signature_mismatch_fails(self):
-		"""POST with invalid HMAC signature raises frappe.AuthenticationError."""
 		payload = MockWhatsAppCloudApi.generate_text_webhook("100200300", "15551234567", "Hello")
-		raw_bytes, _ = self._setup_webhook_request(payload)
+		self._setup_webhook_request(payload)
+		self.mock_db.get_single_value.return_value = self.app_secret
+		with patch("frappe.get_request_header", return_value="sha256=invalid"):
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
-		with patch("frappe.get_request_header", return_value="sha256=invalidhash998877"):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.app_secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
 
-	def test_inbound_text_message_and_contact_creation(self):
-		"""Inbound text webhook resolves/creates contact and saves incoming message."""
-		payload = MockWhatsAppCloudApi.generate_text_webhook(
-			phone_number_id="100200300",
-			from_wa_id="15559876543",
-			text="I need support with my order",
-			profile_name="Bob Builder",
-		)
-		raw_bytes, signature = self._setup_webhook_request(payload)
+	def test_inbound_text_message_routed_to_its_account(self):
+		from whatsapp.whatsapp import webhook as official
 
-		with patch("frappe.get_request_header", return_value=signature):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.app_secret):
-					with patch.object(DeskMessageRepository, "is_duplicate_message", return_value=False):
-						with patch.object(DeskContactRepository, "get_or_create_contact", return_value="CONTACT-BOB") as mock_contact:
-							with patch.object(DeskMessageRepository, "save_incoming_message", return_value={"record_name": "MSG-001", "content": "I need support with my order"}) as mock_save:
-								with patch.object(consent, "handle_incoming_consent", return_value=(False, None)):
-									resp = webhook.handler()
-									self.assertEqual(resp, "ok")
-									mock_contact.assert_called_once_with(
-										wa_id="15559876543",
-										profile_name="Bob Builder",
-										account_or_channel="",
-									)
-									mock_save.assert_called_once()
+		payload = MockWhatsAppCloudApi.generate_text_webhook("100200300", "15559876543", "I need support")
+		value = payload["entry"][0]["changes"][0]["value"]
+		with patch("frappe.db.get_value", return_value="WA-1"), \
+			patch.object(official, "_create_incoming_message") as incoming:
+			official._handle_messages(value)
+		incoming.assert_called_once_with(value["messages"][0], "WA-1", value["contacts"][0]["profile"])
 
 	def test_inbound_order_cart_parsing(self):
 		"""Inbound order cart webhook parses cart items and formats markdown transcript."""
@@ -578,7 +559,9 @@ class TestInboundWebhookMocked(unittest.TestCase):
 			self.mock_db.exists.side_effect = lambda dt, name=None: dt in ("DocType", "WA Message")
 			mock_doc = MagicMock()
 			mock_doc.name = "MSG-ORDER-001"
-			with patch("frappe.get_doc", return_value=mock_doc):
+			with patch("frappe.get_doc", return_value=mock_doc), \
+				patch.object(DeskMessageRepository, "resolve_wa_account", return_value="WA-1"), \
+				patch("nudg.integrations.repository.message_repo.publish_account_event"):
 				saved = DeskMessageRepository.save_incoming_message(
 					channel_name="Direct Channel",
 					msg=msg_dict,
@@ -588,27 +571,18 @@ class TestInboundWebhookMocked(unittest.TestCase):
 				self.assertIn("🛒 Order Placed", saved["content"])
 				self.assertIn("SKU-PRO-MAX", saved["content"])
 
-	def test_stop_keyword_consent_interception(self):
-		"""Inbound STOP keyword updates consent to Opted-Out and suppresses away message."""
-		payload = MockWhatsAppCloudApi.generate_text_webhook(
-			phone_number_id="100200300",
-			from_wa_id="15559876543",
-			text="STOP",
-		)
-		raw_bytes, signature = self._setup_webhook_request(payload)
 
-		with patch("frappe.get_request_header", return_value=signature):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.app_secret):
-					with patch.object(DeskMessageRepository, "is_duplicate_message", return_value=False):
-						with patch.object(DeskContactRepository, "get_or_create_contact", return_value="CONTACT-USER"):
-							with patch.object(DeskMessageRepository, "save_incoming_message", return_value={"record_name": "MSG-STOP", "content": "STOP"}):
-								with patch.object(DeskContactRepository, "update_consent") as mock_update_consent:
-									resp = webhook.handler()
-									self.assertEqual(resp, "ok")
-									mock_update_consent.assert_called_once_with(
-										"CONTACT-USER", "Opted-Out", reason="STOP keyword"
-									)
+	def test_stop_keyword_consent_interception(self):
+		from nudg.services.automation import on_wa_message
+
+		message = frappe._dict(
+			name="MSG-STOP", direction="Incoming", to="CONTACT-USER",
+			whatsapp_account=None, message_id="wamid.STOP", message="STOP", flags=frappe._dict(),
+		)
+		with patch("nudg.api.publish_inbox_change"), \
+			patch.object(DeskContactRepository, "update_consent") as update:
+			on_wa_message(message, "after_insert")
+		update.assert_called_once_with("CONTACT-USER", "Opted-Out", reason="STOP keyword")
 
 	def test_status_update_delivery_progression(self):
 		"""Message status progresses Sent -> Delivered -> Read with precedence protection."""
@@ -730,7 +704,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 			"name": "CAMP-SUMMER-01",
 			"campaign_name": "Summer Discount Promo",
 			"whatsapp_channel": self.channel_doc,
-			"whatsapp_account": None,
+			"whatsapp_account": "WA-1",
 			"whatsapp_template": "summer_promo",
 			"template": "summer_promo",
 			"whatsapp_status": "Draft",
@@ -752,7 +726,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 
 		def mock_sql_query(query, params=None, as_dict=False):
 			q = str(query).lower()
-			if "from `tabwhatsapp campaign recipient`" in q and "where message_id = %s or message = %s" in q:
+			if "from `tabwa campaign recipient`" in q and "where message_id = %s or message = %s" in q:
 				lookup_id = params[0] if params else None
 				for r in campaign_doc.recipients:
 					if getattr(r, "message_id", None) == lookup_id or getattr(r, "message", None) == lookup_id:
@@ -790,8 +764,14 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 		self.mock_db.exists.side_effect = lambda dt, name=None: True if dt in ("DocType", "WA Campaign Recipient", "UTM Campaign") else False
 		self.mock_db.has_column.return_value = True
 
-		# Step 1: Execute Campaign Run within MockWhatsAppCloudApi
-		with MockWhatsAppCloudApi() as mock_api:
+		connector = DirectMetaCloudApiConnector()
+		direct_send = connector.send_template
+		self.mock_db.get_value.return_value = frappe._dict(status="Approved", whatsapp_account="WA-1", language="en")
+		with MockWhatsAppCloudApi() as mock_api, \
+			patch.object(campaigns, "get_connector", return_value=connector), \
+			patch.object(connector, "send_template", side_effect=lambda **kwargs: direct_send(
+				**{**kwargs, "channel_doc": self.channel_doc}
+			)):
 			with patch("frappe.get_doc", return_value=campaign_doc):
 				with patch("frappe.has_permission", return_value=True):
 					with patch.object(campaigns, "check_recipient_consent", return_value=True):
@@ -822,7 +802,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 				status="delivered",
 			)
 			status_dict_1 = status_wh_1["entry"][0]["changes"][0]["value"]["statuses"][0]
-			webhook._process_status_update(status_dict_1, channel_doc=self.channel_doc)
+			campaigns.update_campaign_recipient_status(status_dict_1["id"], status_dict_1["status"])
 
 			# Funnel assertion: 2 Sent, 1 Delivered, 0 Read
 			funnel = campaigns.recalculate_campaign_funnel_counts("CAMP-SUMMER-01")
@@ -838,7 +818,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 				status="read",
 			)
 			status_dict_1_read = status_wh_1_read["entry"][0]["changes"][0]["value"]["statuses"][0]
-			webhook._process_status_update(status_dict_1_read, channel_doc=self.channel_doc)
+			campaigns.update_campaign_recipient_status(status_dict_1_read["id"], status_dict_1_read["status"])
 
 			# Funnel assertion: 2 Sent, 1 Delivered, 1 Read
 			funnel = campaigns.recalculate_campaign_funnel_counts("CAMP-SUMMER-01")
@@ -854,7 +834,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 				status="delivered",
 			)
 			status_dict_2 = status_wh_2["entry"][0]["changes"][0]["value"]["statuses"][0]
-			webhook._process_status_update(status_dict_2, channel_doc=self.channel_doc)
+			campaigns.update_campaign_recipient_status(status_dict_2["id"], status_dict_2["status"])
 
 			status_wh_2_read = MockWhatsAppCloudApi.generate_status_update_webhook(
 				phone_number_id="100200300",
@@ -863,7 +843,7 @@ class TestCampaignEndToEndMocked(unittest.TestCase):
 				status="read",
 			)
 			status_dict_2_read = status_wh_2_read["entry"][0]["changes"][0]["value"]["statuses"][0]
-			webhook._process_status_update(status_dict_2_read, channel_doc=self.channel_doc)
+			campaigns.update_campaign_recipient_status(status_dict_2_read["id"], status_dict_2_read["status"])
 
 			# Final Funnel assertion: 2 Sent, 2 Delivered, 2 Read, 0 Failed
 			funnel = campaigns.recalculate_campaign_funnel_counts("CAMP-SUMMER-01")

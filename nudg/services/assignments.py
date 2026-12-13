@@ -19,6 +19,8 @@ import frappe
 from frappe import _
 from frappe.utils import get_datetime, now_datetime
 
+from nudg.security import get_user_wa_accounts, publish_account_event
+
 RR_HASH = "nudg_rr"
 RR_PROFILE_HASH = "nudg_rr_profile"
 SOURCE_HASH = "nudg_assign_source"
@@ -103,15 +105,12 @@ def _profile_name(doc) -> str | None:
 	return profile or _record_name(doc)
 
 
-def get_assignable_account_users(user: str | None = None) -> list[str]:
+def get_assignable_account_users(user: str | None = None, account: str | None = None) -> list[str]:
 	"""Enabled System Users on the same WA Account team as `user`.
 
 	Membership is the desk team from ``security.get_user_wa_accounts``: a User
-	Permission on one of those accounts, or ownership of that account. Guest is
-	never included. The current user stays selectable when they are a member.
+	Permission on one of those accounts. Guest is excluded. The current user stays selectable when they are a member.
 	"""
-	from nudg.security import get_user_wa_accounts
-
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
 	if not user or user == "Guest":
 		return []
@@ -120,18 +119,18 @@ def get_assignable_account_users(user: str | None = None) -> list[str]:
 	if not accounts:
 		return []
 
+	if account:
+		if account not in accounts:
+			return []
+		accounts = [account]
+
 	members: set[str] = set()
 	permitted = frappe.get_all(
 		"User Permission",
 		filters={"allow": "WA Account", "for_value": ["in", accounts]},
 		pluck="user",
 	)
-	owners = frappe.get_all(
-		"WA Account",
-		filters={"name": ["in", accounts]},
-		pluck="owner",
-	)
-	for name in list(permitted or []) + list(owners or []):
+	for name in permitted or []:
 		if name and name != "Guest":
 			members.add(name)
 	if not members:
@@ -186,11 +185,6 @@ def assign_conversation(profile: str, user: str, source: str = "Manual", enforce
 	canonical = frappe.db.get_value("User", user, "name")
 	if not canonical or canonical == "Guest":
 		frappe.throw(_("User {0} does not exist.").format(user), frappe.DoesNotExistError)
-	if canonical not in set(get_assignable_account_users()):
-		frappe.throw(
-			_("User {0} is not a member of your WhatsApp account.").format(canonical),
-			frappe.PermissionError,
-		)
 	session_user = getattr(getattr(frappe, "session", None), "user", None)
 	if enforce_visibility and canonical != session_user and not can_view_team_users(session_user):
 		frappe.throw(_("Not permitted to assign other users."), frappe.PermissionError)
@@ -198,6 +192,10 @@ def assign_conversation(profile: str, user: str, source: str = "Manual", enforce
 	name = ensure_conversation(profile)
 	doc = frappe.get_doc("WA Profile", name)
 	frappe.has_permission("WA Profile", "write", doc=doc, throw=True)
+
+	account = doc.get("whatsapp_account")
+	if not account or canonical not in get_assignable_account_users(account=account):
+		frappe.throw(_("User {0} is not a member of this WhatsApp account.").format(canonical), frappe.PermissionError)
 
 	clean_source = _clean_source(source)
 	_sync_todo(doc, user=canonical)
@@ -361,7 +359,8 @@ def set_conversation_tags(profile: str, tags: Any) -> dict:
 			add_tag(tag, "WA Profile", name)
 	_notify_inbox(_profile_name(doc))
 
-	frappe.publish_realtime(
+	publish_account_event(
+		doc.get("whatsapp_account"),
 		"nudg_conversation_tags_updated",
 		{
 			"profile": _profile_name(doc),
@@ -370,7 +369,6 @@ def set_conversation_tags(profile: str, tags: Any) -> dict:
 			"tags_str": ", ".join(tags_list),
 			"user": getattr(getattr(frappe, "session", None), "user", None),
 		},
-		after_commit=False,
 	)
 
 	return _serialize(doc, tags=tags_list)
@@ -431,7 +429,8 @@ def auto_assign_round_robin(conversation_doc: str | Any) -> dict:
 	if current:
 		return _serialize(doc, current, status="Assigned")
 
-	agents = get_eligible_desk_agents()
+	account = doc.get("whatsapp_account")
+	agents = [user for user in get_eligible_desk_agents() if account and account in get_user_wa_accounts(user)]
 	if not agents:
 		return _serialize(doc, [], status=_status_for(doc, []))
 
@@ -457,7 +456,8 @@ def auto_assign_round_robin(conversation_doc: str | Any) -> dict:
 		_remember_assignment(profile_name, selected_agent, "Round Robin")
 	_notify_inbox(profile_name)
 
-	frappe.publish_realtime(
+	publish_account_event(
+		account,
 		"nudg_conversation_assigned",
 		{
 			"profile": profile_name,
@@ -465,7 +465,6 @@ def auto_assign_round_robin(conversation_doc: str | Any) -> dict:
 			"assignee": selected_agent,
 			"assignment_source": "Round Robin",
 		},
-		after_commit=False,
 	)
 
 	return _serialize(

@@ -136,6 +136,19 @@ class ERPNextClient:
 	def call_method(self, method: str, payload: dict | None = None) -> Any:
 		return self.request("POST", f"/api/method/{method}", json=payload or {})
 
+	def upload_profile_file(self, profile: str, name: str, content: bytes) -> dict:
+		"""Store a private attachment under its connected WA Profile."""
+		response = self.request(
+			"POST",
+			"/api/method/upload_file",
+			files={"file": (name, content)},
+			data={"doctype": "WA Profile", "docname": profile, "is_private": "1"},
+		)
+		file = response.get("message") if isinstance(response, dict) else None
+		if not isinstance(file, dict) or not file.get("name") or not file.get("file_url"):
+			raise ERPNextClientError("The connected site did not return the uploaded file.")
+		return file
+
 	@staticmethod
 	def _data(result: Any) -> Any:
 		"""Frappe resource calls return the document under ``data``."""
@@ -172,6 +185,8 @@ class ERPNextClient:
 		json: dict | None = None,
 		params: dict | None = None,
 		allow_404: bool = False,
+		files: dict | None = None,
+		data: dict | None = None,
 	) -> Any:
 		# Resolve again so a DNS change to a private address is not reused.
 		self.site_url = validate_site_url(
@@ -185,6 +200,7 @@ class ERPNextClient:
 		}
 		if self._auth_header:
 			headers["Authorization"] = self._auth_header
+		multipart = {"files": files, "data": data} if files is not None else {}
 		try:
 			response = self.transport(
 				method,
@@ -194,6 +210,7 @@ class ERPNextClient:
 				params=params,
 				timeout=self.timeout,
 				allow_redirects=False,
+				**multipart,
 			)
 		except requests.Timeout:
 			raise ERPNextClientError(

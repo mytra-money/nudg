@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { Avatar, Button, Dropdown } from 'frappe-ui'
+import { Avatar, Badge, Button, Dropdown } from 'frappe-ui'
+import { userImage } from '@/utils/frappeSession'
 import { formatRemaining } from '@/utils/format'
 import type { Profile, WindowState } from '@/types'
 
@@ -13,10 +14,13 @@ defineProps<{
   notesOpen: boolean
   chatSearchOpen: boolean
   assigneeSummary: (users: string[]) => string
+  recordActions?: string[]
+  creatingRecord?: boolean
   agentLabel: (user: string) => string
 }>()
 
 const emit = defineEmits<{
+  createRecord: [target: string]
   back: []
   openContact: []
   openAssign: []
@@ -65,21 +69,31 @@ const emit = defineEmits<{
     </div>
 
     <div class="flex shrink-0 items-center gap-1.5">
-      <div
+      <Dropdown
+        v-if="recordActions?.length"
+        :options="recordActions.map((target) => ({
+          label: target === 'Lead' ? 'Create lead' : 'Create support ticket',
+          onClick: () => emit('createRecord', target),
+        }))"
+        align="end"
+      >
+        <Button variant="ghost" size="sm" icon="lucide-link" aria-label="Create external site record" :loading="creatingRecord" />
+      </Dropdown>
+
+      <Badge
         v-if="windowState?.status === 'open'"
-        class="hidden items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 sm:inline-flex"
+        class="!hidden sm:!inline-flex"
+        :label="formatRemaining(windowState.expires_at, now)"
+        theme="green"
         title="24-hour customer care window is open"
-      >
-        <span class="size-1.5 rounded-full bg-emerald-500" />
-        <span>{{ formatRemaining(windowState.expires_at, now) }}</span>
-      </div>
-      <div
+      />
+      <Badge
         v-else
-        class="hidden items-center gap-1 rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800 sm:inline-flex"
+        class="!hidden sm:!inline-flex"
+        label="Window closed"
+        theme="amber"
         title="24-hour window is closed. Send an approved template."
-      >
-        Window closed
-      </div>
+      />
 
       <Button
         v-if="mode === 'sample' && windowState?.status === 'closed'"
@@ -107,6 +121,7 @@ const emit = defineEmits<{
               v-for="person in headerAssignees.slice(0, 3)"
               :key="person"
               :label="agentLabel(person)"
+              :image="userImage(person) || undefined"
               size="sm"
               class="-ml-1 first:ml-0"
             />
@@ -129,7 +144,7 @@ const emit = defineEmits<{
       <button
         type="button"
         class="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-xs font-medium text-wa-muted hover:bg-wa-panel"
-        :class="notesOpen ? 'bg-emerald-50 text-emerald-700' : ''"
+        :class="notesOpen ? 'bg-surface-green-1 text-ink-green-8' : ''"
         :title="notesCount ? `Notes ${notesCount}` : 'Notes'"
         @click="emit('toggleNotes')"
       >

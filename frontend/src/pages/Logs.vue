@@ -3,7 +3,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { Alert, Badge, Button, Dialog, FormControl, TabButtons, TextInput, toast } from 'frappe-ui'
 import { NumberCard } from 'frappe-ui/charts'
 import DeskCard from '@/components/desk/DeskCard.vue'
-import { userFacingError } from '@/utils/errors'
+import { errorText } from '@/utils/errors'
 import { formatDay, formatTime, whatsappScreen } from '@/utils/format'
 import { displayTitle } from '@/utils/titles'
 import { isManager, useDesk } from '@/stores/desk'
@@ -164,7 +164,7 @@ function referenceLabel(row: LogRow) {
 
 function displayMessage(row: LogRow) {
   const raw = row.message || row.response_data || ''
-  return userFacingError(raw, row.level === 'Error' ? 'Something went wrong.' : 'Audit event logged')
+  return errorText(raw, row.level === 'Error' ? 'Something went wrong.' : 'Audit event logged')
 }
 
 function parsePayload(raw?: string) {
@@ -194,7 +194,7 @@ async function copyPayloadText(text: string) {
 async function refreshLogs() {
   isRefreshing.value = true
   try {
-    await desk.refresh()
+    await desk.loadLogs()
     showToast('Message logs refreshed successfully.')
   } catch {
     showToast('Error refreshing logs.')
@@ -240,7 +240,7 @@ function exportCsv() {
 function linkedScreen(doctype?: string) {
   if (!doctype) return null
   const screen = whatsappScreen(doctype)
-  if (!screen || screen.path === '/integrations/logs') return null
+  if (!screen || screen.path === '/logs') return null
   if (screen.manager && !isManager.value) return null
   return screen
 }
@@ -281,7 +281,7 @@ const filteredRows = computed(() => {
     if (eventFilter.value !== 'All' && row.event_type !== eventFilter.value) return false
 
     // Navbar account filter
-    if (desk.account.value && row.account && row.account !== desk.account.value) return false
+    if (desk.account.value && row.account !== desk.account.value) return false
 
     // Search query
     if (searchQuery.value) {
@@ -317,29 +317,15 @@ onMounted(() => {
 watch(
   () => desk.account.value,
   () => {
+    inspectingPayloadLog.value = null
     if (desk.mode.value === 'live') void desk.loadLogs()
   },
+  { flush: 'sync' },
 )
 </script>
 
 <template>
   <div class="flex h-full min-h-0 flex-col bg-surface-base">
-    <!-- Sub-navigation Header Bar -->
-    <header class="flex flex-wrap items-center justify-between border-b border-outline-gray-2 bg-surface-base px-4 py-2 sm:px-6">
-      <div class="flex items-center gap-1 sm:gap-2">
-        <Button route="/integrations" size="sm" variant="ghost" icon-left="lucide-radio" label="WhatsApp numbers" />
-        <Button
-          route="/integrations/logs"
-          size="sm"
-          variant="subtle"
-          theme="green"
-          data-state="active"
-          icon-left="lucide-scroll-text"
-          label="Logs"
-        />
-      </div>
-
-    </header>
 
     <!-- Access Control Warning Banner (if user cannot read logs) -->
     <div v-if="desk.inbox.value && !desk.inbox.value.can_read_logs" class="m-6">

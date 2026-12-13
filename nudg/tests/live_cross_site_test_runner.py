@@ -133,25 +133,19 @@ def run_tests():
     # Status webhook: Delivered -> Read
     print("  Testing Delivery Status Updates (Delivered, Read)...")
     store = RemoteStore.for_account(account_name)
-    store.take({
-        "statuses": [{
-            "id": msg_id_out,
-            "status": "delivered",
-            "timestamp": str(int(time.time())),
-            "recipient_id": test_phone.replace("+", "")
-        }]
+    assert store.apply_delivery_status({
+        "id": msg_id_out,
+        "status": "delivered",
+        "timestamp": str(int(time.time())),
     })
     delivered_msgs = client.get_resources("WA Message", fields=["name", "status"], filters={"message_id": msg_id_out})
     print(f"  skilldzire status after 'delivered': {delivered_msgs[0].get('status')}")
     assert delivered_msgs[0].get("status") == "Delivered"
     
-    store.take({
-        "statuses": [{
-            "id": msg_id_out,
-            "status": "read",
-            "timestamp": str(int(time.time())),
-            "recipient_id": test_phone.replace("+", "")
-        }]
+    assert store.apply_delivery_status({
+        "id": msg_id_out,
+        "status": "read",
+        "timestamp": str(int(time.time())),
     })
     read_msgs = client.get_resources("WA Message", fields=["name", "status"], filters={"message_id": msg_id_out})
     print(f"  skilldzire status after 'read': {read_msgs[0].get('status')}")

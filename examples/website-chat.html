@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nudg website chat demo</title>
+  <style>
+    body { margin: 0; background: #f8fafc; color: #17212b; font: 16px/1.6 system-ui, sans-serif; }
+    main { max-width: 42rem; margin: 12vh auto; padding: 1.5rem; }
+    h1 { font-size: clamp(1.8rem, 5vw, 2.8rem); line-height: 1.15; }
+    code { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Website support demo</h1>
+    <p>Open the chat in the corner to send a website message, or select Continue on WhatsApp to open a separate conversation.</p>
+    <p id="setup" hidden>Supply your widget's public embed token in the URL as <code>?token=YOUR_WEBSITE_TOKEN</code>.</p>
+  </main>
+  <script>
+    const params = new URLSearchParams(location.search)
+    const token = params.get('token')
+    if (token) {
+      const script = document.createElement('script')
+      const baseUrl = params.get('site') === 'skilldzire'
+        ? 'http://skilldzire.localhost:8002'
+        : 'http://whatsdesk.localhost:8002'
+      window.nudgSettings = { websiteToken: token, baseUrl }
+      script.src = baseUrl + '/assets/nudg/js/sdk.js'
+      script.async = true
+      document.body.append(script)
+    } else {
+      document.getElementById('setup').hidden = false
+    }
+  </script>
+</body>
+</html>

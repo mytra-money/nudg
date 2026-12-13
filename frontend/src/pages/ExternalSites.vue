@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Alert, Badge, Button, Password, TextInput, call, Dialog, toast } from 'frappe-ui'
+import { Alert, Badge, Button, Checkbox, Password, TextInput, call, Dialog, toast } from 'frappe-ui'
 import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import LoadingState from '@/components/LoadingState.vue'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { accountArg, labelForAccount } from '@/utils/accountSelection'
-import { userFacingError } from '@/utils/errors'
 import { useDesk } from '@/stores/desk'
 
 const desk = useDesk()
@@ -348,12 +347,9 @@ onMounted(async () => {
         <!-- Top Header Banner -->
         <header class="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-outline-gray-2 bg-surface-base p-5 shadow-sm">
           <div>
-            <div class="flex items-center gap-2">
-              <h1 class="text-lg font-semibold text-ink-gray-9">External Sites</h1>
-              <Badge variant="subtle" theme="gray" label="OAuth 2.0" />
-            </div>
+            <h2 class="text-lg font-semibold text-ink-gray-9">Frappe and ERPNext connections</h2>
             <p class="mt-1 text-sm text-ink-gray-6">
-              Connect external Frappe/ERPNext sites via OAuth. Chats and contacts sync seamlessly, while native Append Actions link messages to CRM records.
+              Connect a site with OAuth to sync chats and contacts and link conversations to CRM records.
             </p>
           </div>
           <Button
@@ -432,7 +428,7 @@ onMounted(async () => {
                   class="mt-3"
                   theme="red"
                   title="Connection issue detected"
-                  :description="userFacingError(site.last_error, 'Could not authenticate with this site.')"
+                  :description="errorText(site.last_error, 'Could not authenticate with this site.')"
                   :primary-action="{ label: 'Refresh', onClick: () => load() }"
                 />
               </div>
@@ -632,7 +628,7 @@ onMounted(async () => {
         <ul v-if="verifyChecks.length" class="space-y-2 rounded-lg border border-outline-gray-2 p-3 bg-surface-gray-1">
           <li v-for="check in verifyChecks" :key="check.name" class="flex items-start justify-between text-xs py-0.5">
             <span class="text-ink-gray-8">{{ check.name }}</span>
-            <span :class="check.ok ? 'font-medium text-ink-green-7' : 'font-medium text-red-600'">
+            <span :class="check.ok ? 'font-medium text-ink-green-7' : 'font-medium text-ink-red-7'">
               {{ check.ok ? 'Passed' : 'Failed' }}
             </span>
           </li>
@@ -676,40 +672,38 @@ onMounted(async () => {
         <div v-else class="space-y-3">
           <div class="flex items-center justify-between text-xs text-ink-gray-6 pb-1 border-b border-outline-gray-2">
             <span>{{ selectedRemoteAccounts.length }} of {{ remoteAccounts.length }} account(s) selected</span>
-            <button class="text-ink-blue font-medium hover:underline cursor-pointer" @click="selectAllAccounts">
-              {{ selectedRemoteAccounts.length === remoteAccounts.length ? 'Deselect All' : 'Select All' }}
-            </button>
+            <Button
+              variant="ghost"
+              size="sm"
+              :label="selectedRemoteAccounts.length === remoteAccounts.length ? 'Deselect all' : 'Select all'"
+              @click="selectAllAccounts"
+            />
           </div>
 
           <div class="max-h-64 overflow-y-auto space-y-2">
             <div
               v-for="acc in remoteAccounts"
               :key="acc.name || acc.account_name"
-              class="flex items-center justify-between p-3 rounded-lg border transition-colors cursor-pointer"
-              :class="selectedRemoteAccounts.includes(acc.name || acc.account_name) ? 'border-outline-blue bg-surface-blue-1/20' : 'border-outline-gray-2 bg-surface-base'"
-              @click="toggleSelectAccount(acc.name || acc.account_name)"
+              class="flex items-center justify-between p-3 rounded-lg border gap-2 transition-colors"
+              :class="selectedRemoteAccounts.includes(acc.name || acc.account_name) ? 'border-outline-green-3 bg-surface-green-1' : 'border-outline-gray-2 bg-surface-base'"
             >
-              <div class="flex items-center gap-3">
-                <input
-                  type="checkbox"
-                  class="rounded border-outline-gray-3 text-ink-blue focus:ring-ink-blue"
-                  :checked="selectedRemoteAccounts.includes(acc.name || acc.account_name)"
-                  @click.stop="toggleSelectAccount(acc.name || acc.account_name)"
-                />
-                <div>
-                  <div class="flex items-center gap-2">
-                    <span class="font-medium text-ink-gray-9">{{ acc.account_name || acc.name }}</span>
-                    <Badge
-                      size="sm"
-                      :theme="acc.exists_locally ? 'blue' : 'green'"
-                      :label="acc.exists_locally ? 'Update Existing' : 'New Account'"
-                    />
-                  </div>
-                  <div class="mt-0.5 text-xs text-ink-gray-5 flex flex-wrap gap-x-3 gap-y-0.5">
-                    <span v-if="acc.phone_id">Phone ID: <code>{{ acc.phone_id }}</code></span>
-                    <span v-if="acc.business_id">WABA: <code>{{ acc.business_id }}</code></span>
-                    <span v-if="acc.app_id">App ID: <code>{{ acc.app_id }}</code></span>
-                  </div>
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-1">
+                  <Checkbox
+                    :model-value="selectedRemoteAccounts.includes(acc.name || acc.account_name)"
+                    :label="acc.account_name || acc.name"
+                    @update:model-value="toggleSelectAccount(acc.name || acc.account_name)"
+                  />
+                  <Badge
+                    size="sm"
+                    :theme="acc.exists_locally ? 'blue' : 'green'"
+                    :label="acc.exists_locally ? 'Update existing' : 'New account'"
+                  />
+                </div>
+                <div class="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-ink-gray-5">
+                  <span v-if="acc.phone_id">Phone ID: <code>{{ acc.phone_id }}</code></span>
+                  <span v-if="acc.business_id">WABA: <code>{{ acc.business_id }}</code></span>
+                  <span v-if="acc.app_id">App ID: <code>{{ acc.app_id }}</code></span>
                 </div>
               </div>
               <Badge

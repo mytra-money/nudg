@@ -31,12 +31,12 @@ import {
   type DirectoryRecipient,
   type DirectoryRecipientList,
 } from '@/services/directoryApi'
-import { useDesk } from '@/stores/desk'
-import { accountArg } from '@/utils/accountSelection'
+import { isManager, useDesk } from '@/stores/desk'
+import { accountArg, defaultWriteAccount } from '@/utils/accountSelection'
 import { bootDirectoryAccess, type DirectoryAccess, type DocAccess } from '@/utils/directoryAccess'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
-import { errorText, rawErrorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 
 const desk = useDesk()
 const live = Boolean(window.csrf_token)
@@ -70,6 +70,9 @@ const importFileName = ref('')
 const importing = ref(false)
 const importResult = ref<DirectoryImportResult | null>(null)
 const confirmDelete = ref(false)
+const consentDecision = ref('')
+const consentSource = ref('')
+const savedConsent = ref('Pending')
 
 const profileForm = ref({
   name: '',
@@ -111,10 +114,20 @@ const visibleProfiles = computed(() => profiles.value)
 const visibleLists = computed(() => lists.value)
 
 function defaultAccount() {
-  return currentAccount.value
+  return defaultWriteAccount(desk.inbox.value?.accounts || [], currentAccount.value)
 }
 
+const accountOptions = computed(() =>
+  (desk.inbox.value?.accounts || []).map((row) => ({
+    label: row.account_name || row.name,
+    value: row.name,
+  })),
+)
+
 function blankProfile() {
+  consentDecision.value = ''
+  consentSource.value = ''
+  savedConsent.value = 'Pending'
   profileForm.value = {
     name: '',
     profile_name: '',
@@ -135,6 +148,9 @@ function blankList() {
 }
 
 function applyProfile(row: DirectoryProfile) {
+  consentDecision.value = ''
+  consentSource.value = ''
+  savedConsent.value = row.consent_status || 'Pending'
   profileForm.value = {
     name: row.name,
     profile_name: row.profile_name || '',
@@ -169,7 +185,7 @@ async function loadAccess() {
     if (row?.profile && row?.recipient_list) access.value = row
     else accessError.value = 'Contacts permissions did not load.'
   } catch (caught) {
-    const message = rawErrorText(caught)
+    const message = errorText(caught)
     accessError.value =
       message && message !== 'Catalog product could not be sent.'
         ? message
@@ -179,7 +195,10 @@ async function loadAccess() {
   }
 }
 
+let recordsRequest = 0
+
 async function loadRecords() {
+  const request = ++recordsRequest
   if (!live) {
     loading.value = false
     return
@@ -189,21 +208,25 @@ async function loadRecords() {
     const account = accountArg(desk.account.value)
     if (profileAccess.value.read) {
       const rows = await listDirectoryProfiles(account, query.value.trim())
+      if (request !== recordsRequest) return
       profiles.value = Array.isArray(rows) ? rows : []
     } else {
       profiles.value = []
     }
     if (listAccess.value.read) {
       const rows = await listDirectoryRecipientLists(account, query.value.trim())
+      if (request !== recordsRequest) return
       lists.value = Array.isArray(rows) ? rows : []
     } else {
       lists.value = []
     }
   } catch (caught) {
-    toast.error(errorText(caught))
+    if (request === recordsRequest) toast.error(errorText(caught))
   } finally {
-    loading.value = false
-    loadedOnce.value = true
+    if (request === recordsRequest) {
+      loading.value = false
+      loadedOnce.value = true
+    }
   }
 }
 
@@ -251,7 +274,7 @@ async function selectList(row: DirectoryRecipientList) {
   if (!live) return
   try {
     const full = await getDirectoryRecipientList(row.name)
-    if (full?.name) applyList(full)
+    if (full?.name && selectedName.value === row.name && listDialogOpen.value) applyList(full)
   } catch (caught) {
     toast.error(errorText(caught))
   }
@@ -296,6 +319,8 @@ async function save() {
         phone_number: profileForm.value.phone_number.trim(),
         whatsapp_account: account,
         status: profileForm.value.status,
+        consent_status: consentDecision.value || undefined,
+        consent_source: consentDecision.value ? consentSource.value.trim() : undefined,
       })
       toast.success(saved.created ? 'Contact created.' : 'Contact saved.')
       creating.value = false
@@ -464,8 +489,13 @@ watch(
   () => {
     creating.value = false
     selectedName.value = null
+    profiles.value = []
+    lists.value = []
+    profileDialogOpen.value = false
+    listDialogOpen.value = false
     void loadRecords()
   },
+  { flush: 'sync' },
 )
 
 onMounted(async () => {
@@ -654,9 +684,16 @@ onMounted(async () => {
         <Alert v-if="formLocked" theme="amber" title="View only">
           You don't have permission to {{ creating ? 'create' : 'edit' }} this contact.
         </Alert>
-        <Alert v-else-if="!currentAccount" theme="amber" title="No account selected">
-          Select a WhatsApp number in the top bar before saving.
+        <Alert v-else-if="!profileForm.whatsapp_account && !defaultAccount()" theme="amber" title="No account available">
+          Connect or get assigned a WhatsApp number before saving.
         </Alert>
+        <FormControl
+          v-model="profileForm.whatsapp_account"
+          type="select"
+          label="WhatsApp account"
+          :options="accountOptions"
+          :disabled="formLocked || !creating || !accountOptions.length"
+        />
         <FormControl v-model="profileForm.profile_name" type="text" label="Name" placeholder="Contact name" :disabled="formLocked" />
         <FormControl v-model="profileForm.phone_number" type="text" label="Phone number" placeholder="+91…" :disabled="formLocked" />
         <FormControl
@@ -666,6 +703,27 @@ onMounted(async () => {
           :options="statusOptions"
           :disabled="formLocked"
         />
+        <p class="text-sm text-ink-gray-7">WhatsApp consent · {{ savedConsent }}</p>
+        <template v-if="isManager && !formLocked">
+          <FormControl
+            v-model="consentDecision"
+            type="select"
+            label="Record consent"
+            :options="[
+              { label: 'Keep current consent', value: '' },
+              { label: 'Opted in', value: 'Opted-In' },
+              { label: 'Opted out', value: 'Opted-Out' },
+            ]"
+          />
+          <FormControl
+            v-if="consentDecision"
+            v-model="consentSource"
+            type="textarea"
+            label="Consent source"
+            placeholder="Where and when the customer gave or withdrew consent"
+            required
+          />
+        </template>
       </form>
       <template #actions>
         <div class="flex w-full items-center justify-between gap-2">
@@ -701,9 +759,16 @@ onMounted(async () => {
         <Alert v-if="formLocked" theme="amber" title="View only">
           You don't have permission to {{ creating ? 'create' : 'edit' }} this recipient list.
         </Alert>
-        <Alert v-else-if="!currentAccount" theme="amber" title="No account selected">
-          Select a WhatsApp number in the top bar before saving.
+        <Alert v-else-if="!listForm.whatsapp_account && !defaultAccount()" theme="amber" title="No account available">
+          Connect or get assigned a WhatsApp number before saving.
         </Alert>
+        <FormControl
+          v-model="listForm.whatsapp_account"
+          type="select"
+          label="WhatsApp account"
+          :options="accountOptions"
+          :disabled="formLocked || !accountOptions.length"
+        />
         <FormControl v-model="listForm.list_name" type="text" label="List name" placeholder="VIP customers" :disabled="formLocked" />
         <FormControl
           v-model="listForm.description"
@@ -779,8 +844,8 @@ onMounted(async () => {
 
     <Dialog v-model="importDialogOpen" title="Import contacts" size="md">
       <div class="space-y-4 py-1">
-        <Alert v-if="!currentAccount" theme="amber" title="No account selected">
-          Select a WhatsApp number in the top bar before importing.
+        <Alert v-if="!defaultAccount()" theme="amber" title="No account available">
+          Connect or get assigned a WhatsApp number before importing.
         </Alert>
         <div class="flex items-center justify-between gap-2 rounded-lg border border-outline-gray-2 bg-surface-gray-1 px-3 py-2.5">
           <div class="min-w-0">
@@ -834,7 +899,7 @@ onMounted(async () => {
             theme="green"
             label="Import"
             :loading="importing"
-            :disabled="!importFileUrl || !currentAccount"
+            :disabled="!importFileUrl || !defaultAccount()"
             @click="runImportContacts"
           />
         </div>

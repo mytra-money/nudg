@@ -14,7 +14,9 @@ import requests
 import frappe
 from frappe import _
 
-GRAPH_DEFAULT = "v23.0"
+from nudg.integrations.webhook import _read_webhook_secret
+
+GRAPH_DEFAULT = "v26.0"
 SETTINGS_DOCTYPE = "WA Signup Settings"
 LEGACY_SETTINGS_DOCTYPE = "WhatsApp Signup Settings"
 _TOKEN_RE = re.compile(r"EAA[A-Za-z0-9]+")
@@ -29,9 +31,20 @@ _PERMISSION_MARKERS = (
 
 
 class EmbeddedSignupError(frappe.ValidationError):
-	def __init__(self, message: str, detail: str | None = None):
+	def __init__(
+		self,
+		message: str,
+		detail: str | None = None,
+		*,
+		code: int | None = None,
+		subcode: int | None = None,
+		user_msg: str | None = None,
+	):
 		super().__init__(message)
 		self.detail = detail or message
+		self.code = code
+		self.subcode = subcode
+		self.user_msg = user_msg
 
 
 def redact(text: str | None) -> str:
@@ -114,30 +127,6 @@ def public_config() -> dict[str, Any]:
 	}
 
 
-def save_settings(app_id: str, config_id: str, app_secret: str | None = None, graph_api_version: str | None = None) -> dict[str, Any]:
-	app_id = (app_id or "").strip()
-	config_id = (config_id or "").strip()
-	version = (graph_api_version or GRAPH_DEFAULT).strip() or GRAPH_DEFAULT
-	if not app_id.isdigit():
-		frappe.throw(_("Enter the numeric Meta App ID."))
-	if not config_id.isdigit():
-		frappe.throw(_("Enter the numeric Embedded Signup configuration ID."))
-	if not version.startswith("v"):
-		frappe.throw(_("Graph API version should look like v23.0."))
-
-	doc = frappe.get_single(SETTINGS_DOCTYPE)
-	doc.enabled = 1
-	doc.app_id = app_id
-	doc.config_id = config_id
-	doc.graph_api_version = version
-	secret = (app_secret or "").strip()
-	if secret:
-		doc.app_secret = secret
-	doc.save(ignore_permissions=True)
-	frappe.db.commit()
-	return public_config()
-
-
 def complete_signup(
 	code: str,
 	waba_id: str | None = None,
@@ -167,6 +156,8 @@ def complete_signup(
 	if messaging_account_id and not messaging_account_id.isdigit():
 		messaging_account_id = ""
 
+	_assert_existing_account_manager(phone_number_id)
+
 	from nudg.integrations.coexistence import on_business_app, start_sync
 
 	phone_mode = _phone_mode(phone_number_id, token, version)
@@ -178,6 +169,7 @@ def complete_signup(
 	# Prefer Messaging account id for subscribed_apps when Meta returns it (2026 WAAC).
 	subscribe_id = messaging_account_id or waba_id
 	pin = "" if coexistence else make_pin()
+	setup_issues: list[dict[str, Any]] = []
 	subscribed, registered, warnings = _finish_cloud(
 		subscribe_id,
 		phone_number_id,
@@ -185,6 +177,7 @@ def complete_signup(
 		pin,
 		version,
 		skip_register=coexistence,
+		issues=setup_issues,
 	)
 	if warnings:
 		if not found:
@@ -192,17 +185,41 @@ def complete_signup(
 		alt_waba, alt_phone = _alternate_ids(waba_id, phone_number_id, found)
 		if alt_waba and alt_phone:
 			alt_subscribe = messaging_account_id or alt_waba
+			alt_issues: list[dict[str, Any]] = []
 			alt_subscribed, alt_registered, alt_warnings = _finish_cloud(
-				alt_subscribe, alt_phone, token, pin, version, skip_register=coexistence
+				alt_subscribe,
+				alt_phone,
+				token,
+				pin,
+				version,
+				skip_register=coexistence,
+				issues=alt_issues,
 			)
 			if not alt_warnings:
 				waba_id, phone_number_id = alt_waba, alt_phone
 				subscribe_id = alt_subscribe
-				subscribed, registered, warnings = alt_subscribed, alt_registered, alt_warnings
+				subscribed, registered, warnings, setup_issues = (
+					alt_subscribed,
+					alt_registered,
+					alt_warnings,
+					alt_issues,
+				)
 
 	payment_ok = check_waba_payment_method(subscribe_id, token, version)
 	if payment_ok is False:
 		warnings.append(payment_user_message())
+		setup_issues.append(
+			{
+				"step": "billing_or_permission",
+				"severity": "error",
+				"code": None,
+				"title": _("Payment method missing on WhatsApp Business Account"),
+				"detail": payment_user_message(),
+				"action": _(
+					"In Meta Business Settings → Billing & Payments, attach a valid payment method to this WABA or ensure your Facebook user has Full Control on its Payment Account."
+				),
+			}
+		)
 
 	title = account_name or _account_title(phone_number_id, token, version, found)
 	display = _mobile_title(str(phone_mode.get("display_phone_number") or "")) or (
@@ -226,7 +243,30 @@ def complete_signup(
 	sync_warnings: list[str] = []
 	if coexistence:
 		sync_warnings = start_sync(phone_number_id, token, version, account)
+		for sw in sync_warnings:
+			setup_issues.append(
+				{
+					"step": "coexistence_sync",
+					"severity": "warning",
+					"code": None,
+					"title": _("WhatsApp Business history sync warning"),
+					"detail": redact(sw),
+					"action": _("New messages will still work, though older chat history may need a manual sync."),
+				}
+			)
+	diagnostics = diagnose_connection(
+		waba_id=subscribe_id,
+		phone_number_id=phone_number_id,
+		token=token,
+		app_id=settings["app_id"],
+		version=version,
+		setup_issues=setup_issues,
+	)
 	stored_name = frappe.db.get_value("WA Account", account, "account_name") or title
+	all_warnings = warnings + sync_warnings
+	for issue in diagnostics["issues"]:
+		if issue["severity"] == "error" and issue["title"] not in all_warnings:
+			all_warnings.append(issue["title"])
 	return {
 		"status": "success",
 		"account": account,
@@ -238,8 +278,11 @@ def complete_signup(
 		"coexistence": coexistence,
 		"payment_ok": payment_ok,
 		"meta_phone_status": str(phone_mode.get("status") or ""),
-		"ready": bool(subscribed and (registered or coexistence)),
-		"warnings": warnings + sync_warnings,
+		"ready": bool(subscribed and (registered or coexistence) and diagnostics["ready"]),
+		"health": diagnostics["health"],
+		"issues": diagnostics["issues"],
+		"checks": diagnostics["checks"],
+		"warnings": all_warnings,
 	}
 
 
@@ -462,13 +505,26 @@ def _request_graph(
 	if response.status_code >= 400 or (isinstance(body, dict) and body.get("error")):
 		message = ""
 		code = None
+		subcode = None
+		user_msg = None
 		if isinstance(body, dict) and isinstance(body.get("error"), dict):
-			message = body["error"].get("message") or ""
-			code = body["error"].get("code")
+			err = body["error"]
+			message = err.get("message") or ""
+			code = _as_int(err.get("code"))
+			subcode = _as_int(err.get("error_subcode"))
+			raw_user_msg = err.get("error_user_msg") or err.get("error_user_title")
+			if raw_user_msg:
+				user_msg = redact(str(raw_user_msg))
 		if code is not None and f"(#{code})" not in message:
 			message = f"(#{code}) {message}".strip()
 		detail = redact(message or response.text or f"Meta returned HTTP {response.status_code}")
-		raise EmbeddedSignupError(user_message(detail), detail)
+		raise EmbeddedSignupError(
+			user_message(detail),
+			detail,
+			code=code,
+			subcode=subcode,
+			user_msg=user_msg,
+		)
 	return body if isinstance(body, dict) else {}
 
 
@@ -604,6 +660,7 @@ def _finish_cloud(
 	pin: str,
 	version: str,
 	skip_register: bool = False,
+	issues: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, bool, list[str]]:
 	subscribed = False
 	registered = False
@@ -614,6 +671,8 @@ def _finish_cloud(
 	except EmbeddedSignupError as exc:
 		_log_meta(exc.detail)
 		warnings.append(str(exc))
+		if issues is not None:
+			issues.append(classify_meta_issue("webhook_subscription", exc))
 	if skip_register:
 		registered = True
 	else:
@@ -623,11 +682,349 @@ def _finish_cloud(
 		except EmbeddedSignupError as exc:
 			_log_meta(exc.detail)
 			warnings.append(str(exc))
+			if issues is not None:
+				issues.append(classify_meta_issue("phone_registration", exc))
 	unique: list[str] = []
 	for warning in warnings:
 		if warning not in unique:
 			unique.append(warning)
 	return subscribed, registered, unique
+
+
+def _as_int(value: Any) -> int | None:
+	try:
+		return int(value)
+	except (TypeError, ValueError):
+		return None
+
+
+def classify_meta_issue(
+	step: str,
+	exc: EmbeddedSignupError | None = None,
+	*,
+	code: int | None = None,
+	detail: str = "",
+	severity: str = "error",
+) -> dict[str, Any]:
+	"""Map a live Meta API error into an actionable diagnostic item."""
+	err_code = exc.code if exc else code
+	raw_detail = (exc.user_msg or exc.detail) if exc else detail
+	clean_detail = redact(raw_detail)
+	lower = clean_detail.lower()
+
+	if "paid message" in lower or "payment" in lower or err_code == 131042:
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("Paid message / billing permission missing in Meta"),
+			"detail": clean_detail or _("Meta blocked access to the paid message account for this WABA."),
+			"action": _(
+				"In Meta Business Settings → Billing & Payments and Accounts → WhatsApp Accounts, ensure your Facebook user has Full Control on both the WABA and its Payment Account (or attach your own payment method if this WABA uses another provider's credit line)."
+			),
+		}
+	if err_code == 190:
+		return {
+			"step": "token",
+			"severity": severity,
+			"code": err_code,
+			"title": _("Meta access token expired or invalid"),
+			"detail": clean_detail,
+			"action": _("Click Reconnect with Facebook to issue a fresh access token."),
+		}
+	if err_code in (368, 131031):
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("WhatsApp account is restricted or locked by Meta"),
+			"detail": clean_detail,
+			"action": _("Open WhatsApp Manager → Account Quality in Meta Business Suite to resolve the restriction."),
+		}
+	if err_code == 133010:
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("Phone number is not registered on WhatsApp Cloud API"),
+			"detail": clean_detail,
+			"action": _("Re-run Embedded Signup or register the phone number in WhatsApp Manager."),
+		}
+	if err_code in (3, 10) or (err_code is not None and 200 <= err_code <= 299) or _permission_denied(clean_detail):
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("Missing Meta permissions for this WhatsApp account"),
+			"detail": clean_detail,
+			"action": _(
+				"Ensure your Facebook profile has Full Control on the Business Portfolio and WhatsApp Account in Meta Business Settings, then reconnect."
+			),
+		}
+	if step == "webhook_subscription":
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("Nudg could not subscribe to inbound webhooks"),
+			"detail": clean_detail,
+			"action": _(
+				"Verify that your Meta App has the WhatsApp 'messages' webhook field subscribed and click Re-check Meta Status."
+			),
+		}
+	if step == "phone_registration":
+		return {
+			"step": step,
+			"severity": severity,
+			"code": err_code,
+			"title": _("Phone number registration failed in Meta"),
+			"detail": clean_detail,
+			"action": _("Check if this number is still active with another provider or retry registration."),
+		}
+	return {
+		"step": step,
+		"severity": severity,
+		"code": err_code,
+		"title": _("Meta returned an error during setup"),
+		"detail": clean_detail,
+		"action": _("Review the Meta details above and reconnect once resolved."),
+	}
+
+
+def diagnose_connection(
+	*,
+	waba_id: str,
+	phone_number_id: str,
+	token: str,
+	app_id: str,
+	version: str,
+	setup_issues: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+	"""Query Meta live for webhook subscription, phone status, and callback overrides."""
+	issues: list[dict[str, Any]] = list(setup_issues or [])
+	checks: dict[str, Any] = {
+		"app_subscribed": None,
+		"phone_status": "",
+		"quality_rating": "",
+		"code_verification_status": "",
+		"override_callback_uri": "",
+		"other_subscribed_apps": [],
+		"webhook_verify_configured": True,
+		"webhook_signature_configured": False,
+	}
+
+	try:
+		if frappe.db.exists("DocType", "WA Settings"):
+			checks["webhook_signature_configured"] = bool(_read_webhook_secret().strip())
+			verify_token = frappe.db.get_single_value("WA Settings", "webhook_verify_token")
+			if not verify_token:
+				checks["webhook_verify_configured"] = False
+				issues.append(
+					{
+						"step": "local_webhook",
+						"severity": "warning",
+						"code": None,
+						"title": _("Webhook Verify Token is not set in WA Settings"),
+						"detail": _("WA Settings.webhook_verify_token is empty on this site."),
+						"action": _("Ask your site administrator to verify the Meta webhook configuration."),
+					}
+				)
+	except Exception:
+		pass
+	if not checks["webhook_signature_configured"]:
+		issues.append({
+			"step": "local_webhook_signature",
+			"severity": "error",
+			"code": None,
+			"title": _("Meta webhook signature verification is unavailable"),
+			"detail": _("This site needs the Meta App Secret to accept inbound WhatsApp events."),
+			"action": _("Ask your site administrator to configure the Meta App Secret in WA Settings."),
+		})
+
+	if token and (not waba_id or not app_id):
+		issues.append(
+			{
+				"step": "webhook_subscription",
+				"severity": "error",
+				"code": None,
+				"title": _("Webhook subscription could not be verified"),
+				"detail": _("The WhatsApp Business Account ID or Meta App ID is missing."),
+				"action": _("Verify the IDs on the WhatsApp account or reconnect through Embedded Signup."),
+			}
+		)
+
+	if phone_number_id and token:
+		try:
+			phone_info = _graph(
+				"GET",
+				f"https://graph.facebook.com/{version}/{phone_number_id}",
+				params={
+					"fields": "display_phone_number,status,code_verification_status,quality_rating,name_status,is_on_biz_app,platform_type,webhook_configuration"
+				},
+				token=token,
+			)
+			phone_status = str(phone_info.get("status") or "").upper()
+			checks["phone_status"] = phone_status
+			checks["quality_rating"] = str(phone_info.get("quality_rating") or "")
+			checks["code_verification_status"] = str(phone_info.get("code_verification_status") or "")
+			webhook_cfg = phone_info.get("webhook_configuration") or {}
+			if isinstance(webhook_cfg, dict) and webhook_cfg.get("override_callback_uri"):
+				checks["override_callback_uri"] = str(webhook_cfg["override_callback_uri"])
+			if phone_status and phone_status != "CONNECTED":
+				issues.append(
+					{
+						"step": "phone_status",
+						"severity": "error" if phone_status in ("DISCONNECTED", "BANNED", "UNVERIFIED") else "warning",
+						"code": None,
+						"title": _("Phone number status in Meta is {0}").format(phone_status),
+						"detail": _("Meta reports this phone number is currently {0} instead of CONNECTED.").format(phone_status),
+						"action": _(
+							"Check WhatsApp Manager → Phone Numbers for verification, display name review, or account restrictions."
+						),
+					}
+				)
+		except EmbeddedSignupError as exc:
+			_log_meta(exc.detail)
+			if not any(i.get("step") == "phone_registration" for i in issues):
+				issues.append(classify_meta_issue("phone_status", exc))
+
+	if waba_id and app_id and token:
+		try:
+			subs = _graph(
+				"GET",
+				f"https://graph.facebook.com/{version}/{waba_id}/subscribed_apps",
+				token=token,
+			)
+			rows = subs.get("data") or []
+			app_found = False
+			other_apps: list[str] = []
+			for row in rows:
+				if not isinstance(row, dict):
+					continue
+				app_data = row.get("whatsapp_business_api_data") or {}
+				sub_id = str(app_data.get("id") or row.get("id") or "")
+				sub_name = str(app_data.get("name") or row.get("name") or sub_id)
+				override_uri = str(row.get("override_callback_uri") or "")
+				if sub_id == str(app_id):
+					app_found = True
+					if override_uri:
+						checks["override_callback_uri"] = override_uri
+				elif sub_id:
+					other_apps.append(sub_name or sub_id)
+			checks["app_subscribed"] = app_found
+			checks["other_subscribed_apps"] = other_apps
+			if not app_found and not any(i.get("step") == "webhook_subscription" for i in issues):
+				issues.append(
+					{
+						"step": "webhook_subscription",
+						"severity": "error",
+						"code": None,
+						"title": _("Nudg Meta App is not subscribed to this WABA"),
+						"detail": _(
+							"Meta's subscribed_apps list for WABA {0} does not include Nudg's App ID ({1})."
+						).format(waba_id, app_id or "unset"),
+						"action": _(
+							"Click Retry Webhook Subscription or reconnect via Embedded Signup. Also verify your Meta App Dashboard has the 'messages' webhook field subscribed."
+						),
+					}
+				)
+			if checks["override_callback_uri"]:
+				issues.append(
+					{
+						"step": "webhook_override",
+						"severity": "warning",
+						"code": None,
+						"title": _("Webhook URL override is set in Meta"),
+						"detail": _("Meta has an override_callback_uri configured: {0}").format(
+							checks["override_callback_uri"]
+						),
+						"action": _(
+							"If inbound messages are going to another system (e.g. ERPNext or Interakt), remove or update the override URL in Meta so webhooks reach Nudg."
+						),
+					}
+				)
+			elif other_apps and not app_found:
+				issues.append(
+					{
+						"step": "other_app_subscribed",
+						"severity": "warning",
+						"code": None,
+						"title": _("WABA is currently subscribed to another Meta app"),
+						"detail": _("Currently subscribed app(s): {0}").format(", ".join(other_apps)),
+						"action": _(
+							"Subscribe Nudg's Meta App to this WABA, or remove conflicting app subscriptions if using the same Meta App."
+						),
+					}
+				)
+		except EmbeddedSignupError as exc:
+			_log_meta(exc.detail)
+			if not any(i.get("step") == "webhook_subscription" for i in issues):
+				issues.append(classify_meta_issue("webhook_subscription", exc))
+
+	deduped: list[dict[str, Any]] = []
+	seen: set[tuple[str, str]] = set()
+	for item in issues:
+		key = (str(item.get("step") or ""), str(item.get("title") or ""))
+		if key not in seen:
+			seen.add(key)
+			deduped.append(item)
+
+	has_error = any(item.get("severity") == "error" for item in deduped)
+	has_warning = any(item.get("severity") == "warning" for item in deduped)
+	health = "error" if has_error else ("warning" if has_warning else "ready")
+	return {
+		"ready": not has_error,
+		"health": health,
+		"issues": deduped,
+		"checks": checks,
+	}
+
+
+def diagnose_account(account_name: str, retry_subscribe: bool = False) -> dict[str, Any]:
+	"""Run live Meta diagnostics for a saved WA Account and optionally retry webhook subscription."""
+	doc = frappe.get_doc("WA Account", account_name)
+	token = ""
+	if hasattr(doc, "get_password"):
+		token = (doc.get_password("access_token", raise_exception=False) or "").strip()
+	waba_id = str(doc.get("business_id") or "").strip()
+	phone_number_id = str(doc.get("phone_id") or "").strip()
+	app_id = str(doc.get("app_id") or "").strip()
+	if not app_id and frappe.db.exists("DocType", SETTINGS_DOCTYPE):
+		app_id = str(frappe.db.get_single_value(SETTINGS_DOCTYPE, "app_id") or "").strip()
+	version = GRAPH_DEFAULT
+	if frappe.db.exists("DocType", SETTINGS_DOCTYPE):
+		version = str(frappe.db.get_single_value(SETTINGS_DOCTYPE, "graph_api_version") or GRAPH_DEFAULT).strip() or GRAPH_DEFAULT
+
+	setup_issues: list[dict[str, Any]] = []
+	if not token:
+		setup_issues.append(
+			{
+				"step": "token",
+				"severity": "error",
+				"code": None,
+				"title": _("Access token is missing on this WA Account"),
+				"detail": _("No Meta access token is stored for {0}.").format(doc.name),
+				"action": _("Reconnect the number via Embedded Signup or paste a valid permanent token."),
+			}
+		)
+	elif retry_subscribe and waba_id:
+		try:
+			subscribe_app(waba_id, token, version)
+		except EmbeddedSignupError as exc:
+			_log_meta(exc.detail)
+			setup_issues.append(classify_meta_issue("webhook_subscription", exc))
+
+	result = diagnose_connection(
+		waba_id=waba_id,
+		phone_number_id=phone_number_id,
+		token=token,
+		app_id=app_id,
+		version=version,
+		setup_issues=setup_issues,
+	)
+	result["account"] = doc.name
+	result["account_name"] = doc.get("account_name") or doc.name
+	return result
 
 
 def _mobile_title(display: str | None) -> str:
@@ -740,6 +1137,14 @@ def _secret_changed(doc, fieldname: str) -> bool:
 	return str(incoming) != str(stored)
 
 
+def _assert_existing_account_manager(phone_id: str) -> None:
+	from nudg.security import is_account_manager
+
+	existing = frappe.db.get_value("WA Account", {"phone_id": phone_id}, "name")
+	if existing and not is_account_manager(existing):
+		frappe.throw(_("You do not have permission to reconnect this WhatsApp number."), frappe.PermissionError)
+
+
 def _upsert_account(
 	account_name: str,
 	phone_id: str,
@@ -757,6 +1162,7 @@ def _upsert_account(
 ) -> str:
 	existing = frappe.db.get_value("WA Account", {"phone_id": phone_id}, "name")
 	if existing:
+		_assert_existing_account_manager(phone_id)
 		doc = frappe.get_doc("WA Account", existing)
 	else:
 		title = account_name
@@ -772,6 +1178,10 @@ def _upsert_account(
 	# Embedded Signup is the only writer of these Meta fields after this save.
 	doc.flags.allow_embedded_credential_update = True
 	meta = frappe.get_meta("WA Account")
+	if meta.get_field("app") and not doc.get("app"):
+		doc.app = "nudg" if "nudg" in frappe.get_installed_apps() else "whatsapp"
+	if meta.get_field("disabled"):
+		doc.disabled = 0
 	if meta.get_field("embedded_signup"):
 		doc.embedded_signup = 1
 	if pin and meta.get_field("two_step_pin"):

@@ -2,14 +2,15 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { Alert, Badge, Button, Dialog, FormControl, Select, TextInput, dialog, toast } from 'frappe-ui'
 import { NumberCard } from 'frappe-ui/charts'
+import AccountSelect from '@/components/AccountSelect.vue'
 import DeskCard from '@/components/desk/DeskCard.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import DeskSplit from '@/components/desk/DeskSplit.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { displayTitle } from '@/utils/titles'
-import { accountArg, labelForAccount } from '@/utils/accountSelection'
+import { accountArg, accountSelectOptions, initialCreateAccount, labelForAccount } from '@/utils/accountSelection'
 import { useDesk } from '@/stores/desk'
 import {
   createCatalog,
@@ -18,6 +19,7 @@ import {
   deleteCatalogItem,
   listCatalogItems,
   listCatalogs,
+  pullCatalogsFromMeta,
   sendCatalogProduct,
   syncCatalog,
   updateCatalog,
@@ -32,6 +34,7 @@ const catalogs = ref<any[]>([])
 const items = ref<any[]>([])
 const selectedCatalogName = ref<string | null>(null)
 const busy = ref(false)
+const pulling = ref(false)
 const searchQuery = ref('')
 const itemSearchQuery = ref('')
 const itemStatusFilter = ref<'all' | 'Active' | 'Inactive'>('all')
@@ -51,10 +54,12 @@ const sampleCatalogs: any[] = [
     catalog_name: 'Sundarban Signature Spices',
     whatsapp_account: 'Sundarban Sales',
     status: 'Active',
-    meta_catalog_id: 'meta_cat_8829104812',
-    sync_status: 'Error',
-    sync_error:
-      'Meta Commerce Catalog sync is not enabled in this build. Catalog data is stored on this site only.',
+    meta_catalog_id: '882910481200417',
+    sync_status: 'Synced',
+    sync_error: '',
+    is_connected: 1,
+    is_catalog_visible: 1,
+    is_cart_enabled: 1,
     description: 'Single-origin spices, hand-harvested green cardamom, Tellicherry pepper, and saffron from organic reserves.',
     modified: new Date(Date.now() - 3600_000 * 2).toISOString(),
   },
@@ -63,10 +68,12 @@ const sampleCatalogs: any[] = [
     catalog_name: 'Festive Hampers & Spice Trunks',
     whatsapp_account: 'Sundarban Dispatch',
     status: 'Active',
-    meta_catalog_id: 'meta_cat_9931849102',
-    sync_status: 'Error',
-    sync_error:
-      'Meta Commerce Catalog sync is not enabled in this build. Catalog data is stored on this site only.',
+    meta_catalog_id: '993184910200583',
+    sync_status: 'Synced',
+    sync_error: '',
+    is_connected: 1,
+    is_catalog_visible: 1,
+    is_cart_enabled: 1,
     description: 'Curated wooden gift boxes, handcrafted brass spice boxes, and festive corporate allocations.',
     modified: new Date(Date.now() - 3600_000 * 24).toISOString(),
   },
@@ -83,6 +90,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 850,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_crd_01',
       status: 'Active',
       sort_order: 1,
@@ -96,6 +104,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 420,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_pep_02',
       status: 'Active',
       sort_order: 2,
@@ -109,6 +118,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 650,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_saf_03',
       status: 'Active',
       sort_order: 3,
@@ -122,6 +132,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 310,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_cin_04',
       status: 'Active',
       sort_order: 4,
@@ -137,6 +148,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 2400,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_trk_01',
       status: 'Active',
       sort_order: 1,
@@ -150,6 +162,7 @@ const sampleItemsByCatalog: Record<string, any[]> = {
       price: 1750,
       currency: 'INR',
       image: '',
+      sync_status: 'Synced',
       meta_retailer_id: 'ret_dba_02',
       status: 'Active',
       sort_order: 2,
@@ -168,11 +181,35 @@ function showToast(message: string, isError = false) {
 const catalogEditorOpen = ref(false)
 const catalogEditorMode = ref<'create' | 'edit'>('create')
 const editingCatalogName = ref('')
-const catalogForm = ref({ catalog_name: '', whatsapp_account: '', description: '', status: 'Draft' })
+const emptyCatalogForm = () => ({
+  catalog_name: '',
+  whatsapp_account: '',
+  description: '',
+  status: 'Draft',
+  meta_catalog_id: '',
+  is_catalog_visible: true,
+  is_cart_enabled: true,
+})
+const catalogForm = ref(emptyCatalogForm())
 const itemEditorOpen = ref(false)
 const itemEditorMode = ref<'create' | 'edit'>('create')
 const editingItemName = ref('')
-const itemForm = ref({ item_name: '', sku: '', description: '', price: '', currency: 'INR', status: 'Active', image: '' })
+const emptyItemForm = () => ({
+  item_name: '',
+  sku: '',
+  meta_retailer_id: '',
+  description: '',
+  price: '',
+  currency: 'INR',
+  availability: 'in stock',
+  condition: 'new',
+  brand: '',
+  product_url: '',
+  image: '',
+  image_url: '',
+  status: 'Active',
+})
+const itemForm = ref(emptyItemForm())
 const savingCatalog = ref(false)
 const catalogAction = ref<'save' | 'delete' | null>(null)
 
@@ -180,22 +217,27 @@ const currentAccount = computed(() => accountArg(desk.account.value) || '')
 const currentAccountLabel = computed(() =>
   labelForAccount(desk.inbox.value?.accounts || [], currentAccount.value),
 )
+const accountOptions = computed(() => accountSelectOptions(desk.inbox.value?.accounts || []))
 
 /** Demo-mode helper: keep rows that belong to the selected number. */
 function forAccount<T extends { whatsapp_account?: string }>(rows: T[]): T[] {
   const account = currentAccount.value
   if (!account) return rows
-  return rows.filter((row) => !row.whatsapp_account || row.whatsapp_account === account)
+  return rows.filter((row) => row.whatsapp_account === account)
 }
 
 function startCatalog(existing?: any) {
   catalogEditorMode.value = existing ? 'edit' : 'create'
   editingCatalogName.value = existing?.name || ''
   catalogForm.value = {
+    ...emptyCatalogForm(),
     catalog_name: existing?.catalog_name || '',
-    whatsapp_account: currentAccount.value || '',
+    whatsapp_account: existing?.whatsapp_account || initialCreateAccount(desk.inbox.value?.accounts || [], currentAccount.value) || '',
     description: existing?.description || '',
     status: existing?.status || 'Draft',
+    meta_catalog_id: existing?.meta_catalog_id || '',
+    is_catalog_visible: existing ? Boolean(existing.is_catalog_visible) : true,
+    is_cart_enabled: existing ? Boolean(existing.is_cart_enabled) : true,
   }
   catalogEditorOpen.value = true
 }
@@ -207,22 +249,16 @@ function startItem(existing?: any) {
   }
   itemEditorMode.value = existing ? 'edit' : 'create'
   editingItemName.value = existing?.name || ''
-  itemForm.value = {
-    item_name: existing?.item_name || '',
-    sku: existing?.sku || '',
-    description: existing?.description || '',
-    price: existing?.price != null ? String(existing.price) : '',
-    currency: existing?.currency || 'INR',
-    status: existing?.status || 'Active',
-    image: existing?.image || '',
-  }
+  const blank = emptyItemForm()
+  itemForm.value = Object.fromEntries(
+    Object.entries(blank).map(([key, fallback]) => [key, existing?.[key] != null ? String(existing[key]) : fallback]),
+  ) as typeof blank
   itemEditorOpen.value = true
 }
 
 async function saveCatalogForm() {
-  catalogForm.value.whatsapp_account = currentAccount.value
   if (!catalogForm.value.whatsapp_account) {
-    showToast('Select a WhatsApp number in the top bar first.', true)
+    showToast('Select a WhatsApp account.', true)
     return
   }
   const catalogName = catalogForm.value.catalog_name.trim()
@@ -267,23 +303,23 @@ async function saveCatalogForm() {
       showToast(catalogEditorMode.value === 'edit' ? 'Catalog updated' : 'Catalog created')
       return
     }
+    const fields = {
+      description: catalogForm.value.description.trim(),
+      status: catalogForm.value.status,
+      meta_catalog_id: catalogForm.value.meta_catalog_id.trim(),
+      is_catalog_visible: catalogForm.value.is_catalog_visible ? 1 : 0,
+      is_cart_enabled: catalogForm.value.is_cart_enabled ? 1 : 0,
+    } as const
     const saved =
       catalogEditorMode.value === 'edit'
-        ? await updateCatalog({
-            name: editingCatalogName.value,
-            catalog_name: catalogName,
-            whatsapp_account: catalogForm.value.whatsapp_account || undefined,
-            description: catalogForm.value.description.trim(),
-            status: catalogForm.value.status,
-          })
-        : await createCatalog({
-            catalog_name: catalogName,
-            whatsapp_account: catalogForm.value.whatsapp_account || undefined,
-            description: catalogForm.value.description.trim(),
-            status: catalogForm.value.status,
-          })
+        ? await updateCatalog({ name: editingCatalogName.value, catalog_name: catalogName, ...fields })
+        : await createCatalog({ catalog_name: catalogName, whatsapp_account: catalogForm.value.whatsapp_account, ...fields })
     catalogEditorOpen.value = false
-    showToast(catalogEditorMode.value === 'edit' ? 'Catalog updated' : 'Catalog created')
+    if (saved?.sync_status === 'Error') {
+      showToast(`Saved in Nudg, but Meta sync failed: ${saved.sync_error || 'unknown error'}`, true)
+    } else {
+      showToast(catalogEditorMode.value === 'edit' ? 'Catalog saved and synced with Meta' : 'Catalog created on Meta')
+    }
     selectedCatalogName.value = saved?.name || catalogName
     await load()
   } catch (caught) {
@@ -300,7 +336,7 @@ function removeCatalog() {
   const label = catalogForm.value.catalog_name || name
   dialog.danger({
     title: 'Delete catalog?',
-    message: `Remove “${label}” and its items from Nudg?`,
+    message: `Unlink “${label}” from WhatsApp on Meta and remove it and its items from Nudg? The catalog itself stays in Meta Commerce Manager.`,
     onConfirm: async () => {
       savingCatalog.value = true
       catalogAction.value = 'delete'
@@ -328,7 +364,7 @@ function removeItem() {
   const label = itemForm.value.item_name || name
   dialog.danger({
     title: 'Delete item?',
-    message: `Remove “${label}” from this catalog?`,
+    message: `Delete “${label}” from this catalog and from the Meta catalog?`,
     onConfirm: async () => {
       savingCatalog.value = true
       catalogAction.value = 'delete'
@@ -363,15 +399,12 @@ async function saveItemForm() {
   try {
     if (!isLive) {
       const row = {
+        ...itemForm.value,
         name: itemEditorMode.value === 'edit' ? editingItemName.value : `item-${Date.now()}`,
         catalog: catalogName,
         item_name: itemName,
-        sku: itemForm.value.sku.trim(),
-        description: itemForm.value.description.trim(),
         price: Number(itemForm.value.price || 0),
-        currency: itemForm.value.currency || 'INR',
-        status: itemForm.value.status,
-        image: itemForm.value.image.trim(),
+        sync_status: 'Synced',
       }
       const bucket = sampleItemsByCatalog[catalogName] || (sampleItemsByCatalog[catalogName] = [])
       if (itemEditorMode.value === 'edit') {
@@ -385,31 +418,21 @@ async function saveItemForm() {
       showToast(itemEditorMode.value === 'edit' ? 'Item updated' : 'Item added')
       return
     }
-    if (itemEditorMode.value === 'edit') {
-      await updateCatalogItem({
-        name: editingItemName.value,
-        item_name: itemName,
-        sku: itemForm.value.sku.trim(),
-        description: itemForm.value.description.trim(),
-        price: itemForm.value.price,
-        currency: itemForm.value.currency,
-        status: itemForm.value.status,
-        image: itemForm.value.image.trim(),
-      })
-    } else {
-      await createCatalogItem({
-        catalog: catalogName,
-        item_name: itemName,
-        sku: itemForm.value.sku.trim(),
-        description: itemForm.value.description.trim(),
-        price: itemForm.value.price,
-        currency: itemForm.value.currency,
-        status: itemForm.value.status,
-        image: itemForm.value.image.trim(),
-      })
-    }
+    const fields = Object.fromEntries(
+      Object.entries(itemForm.value).map(([key, value]) => [key, typeof value === 'string' ? value.trim() : value]),
+    ) as typeof itemForm.value
+    const saved =
+      itemEditorMode.value === 'edit'
+        ? await updateCatalogItem({ ...fields, name: editingItemName.value, item_name: itemName })
+        : await createCatalogItem({ ...fields, catalog: catalogName, item_name: itemName })
     itemEditorOpen.value = false
-    showToast(itemEditorMode.value === 'edit' ? 'Item updated' : 'Item added')
+    if (saved?.sync_status === 'Error') {
+      showToast(`Saved in Nudg, but Meta rejected it: ${saved.sync_error || 'unknown error'}`, true)
+    } else if (saved?.sync_status === 'Synced') {
+      showToast(itemEditorMode.value === 'edit' ? 'Item saved on Meta' : 'Item added to Meta catalog')
+    } else {
+      showToast('Item saved. Sync the catalog to send it to Meta.')
+    }
     await open(catalogName)
   } catch (caught) {
     showToast(errorText(caught), true)
@@ -430,7 +453,12 @@ function loadSample() {
   items.value = selectedCatalogName.value ? sampleItemsByCatalog[selectedCatalogName.value] || [] : []
 }
 
+let catalogRequest = 0
+let itemRequest = 0
+
 async function load() {
+  const request = ++catalogRequest
+  const account = currentAccount.value
   loading.value = true
   error.value = null
   const isLive = Boolean(window.csrf_token)
@@ -439,8 +467,9 @@ async function load() {
       loadSample()
       return
     }
-    const result = await listCatalogs(currentAccount.value || undefined)
-    catalogs.value = result || []
+    const result = await listCatalogs(account || undefined)
+    if (request !== catalogRequest) return
+    catalogs.value = forAccount(result || [])
     ensureSelection()
     if (selectedCatalogName.value) {
       await open(selectedCatalogName.value)
@@ -448,27 +477,33 @@ async function load() {
       items.value = []
     }
   } catch (caught) {
+    if (request !== catalogRequest) return
     if (!isLive) {
       loadSample()
     } else {
       error.value = errorText(caught)
     }
   } finally {
-    loading.value = false
+    if (request === catalogRequest) loading.value = false
   }
 }
 
 async function open(name: string) {
+  const catalog = catalogs.value.find((row) => row.name === name)
+  if (!catalog || !forAccount([catalog]).length) return
+  const request = ++itemRequest
   selectedCatalogName.value = name
+  items.value = []
   const isLive = Boolean(window.csrf_token)
   try {
     if (!isLive) {
       items.value = sampleItemsByCatalog[name] || []
       return
     }
-    const result = await listCatalogItems(name)
-    items.value = result || []
+    const result = await listCatalogItems(name, '', catalog.whatsapp_account)
+    if (request === itemRequest) items.value = forAccount(result || [])
   } catch (caught) {
+    if (request !== itemRequest) return
     if (!isLive) {
       items.value = sampleItemsByCatalog[name] || []
     } else {
@@ -477,26 +512,53 @@ async function open(name: string) {
   }
 }
 
+async function pullFromMeta() {
+  const targetAccount = currentAccount.value || initialCreateAccount(desk.inbox.value?.accounts || [], '')
+  if (!targetAccount) {
+    showToast('Select a WhatsApp account in the top bar first.', true)
+    return
+  }
+  if (!window.csrf_token) {
+    showToast('Demo data: connect a WhatsApp account to pull catalogs from Meta.')
+    return
+  }
+  pulling.value = true
+  try {
+    const result = await pullCatalogsFromMeta(targetAccount)
+    const failed = (result.catalogs || []).filter((row: any) => row.error)
+    const warnings: string[] = result.warnings || []
+    if (failed.length || warnings.length) {
+      showToast([...failed.map((row: any) => `${row.catalog}: ${row.error}`), ...warnings].join('\n'), true)
+    } else if (!result.total_catalogs) {
+      showToast('No catalog is connected to this WhatsApp account on Meta yet.')
+    } else {
+      showToast(`Pulled ${result.total_catalogs} catalog${result.total_catalogs === 1 ? '' : 's'} from Meta`)
+    }
+    await load()
+  } catch (caught) {
+    showToast(errorText(caught), true)
+  } finally {
+    pulling.value = false
+  }
+}
+
 async function sync(name: string) {
   busy.value = true
   const isLive = Boolean(window.csrf_token)
   try {
     if (!isLive) {
-      const target = catalogs.value.find((c) => c.name === name)
-      const message =
-        'Meta Commerce Catalog sync is not enabled in this build. Catalog data is stored on this site only.'
-      if (target) {
-        target.sync_status = 'Error'
-        target.sync_error = message
-      }
-      showToast(message, true)
+      showToast('Demo data: connect a WhatsApp account to sync with Meta.')
       return
     }
     const result = await syncCatalog(name)
-    if (result.sync_error || result.sync_status === 'Error') {
-      showToast(result.sync_error || 'Catalog sync is not available.', true)
+    if (result.sync_status === 'Error') {
+      showToast(result.sync_error || 'Meta did not accept the catalog.', true)
     } else {
-      showToast(result.sync_status || 'Sync requested successfully.')
+      const pulled = result.pulled || {}
+      showToast(
+        `Synced with Meta: ${result.pushed || 0} pushed, ${(pulled.created || 0) + (pulled.updated || 0)} pulled` +
+          (pulled.removed ? `, ${pulled.removed} removed on Meta` : ''),
+      )
     }
     await load()
     if (selectedCatalogName.value === name) await open(name)
@@ -549,10 +611,6 @@ const selectedCatalog = computed(() => {
 })
 
 const syncStatusLabel = computed(() => selectedCatalog.value?.sync_status || 'Not synced')
-const syncStatusDetail = computed(() => {
-  if (selectedCatalog.value?.sync_error) return selectedCatalog.value.sync_error
-  return 'Catalog data is stored on this site. Meta catalog import is not available.'
-})
 
 const filteredCatalogs = computed(() => {
   if (!searchQuery.value) return catalogs.value
@@ -590,6 +648,13 @@ const catalogStatusOptions = [
   { label: 'Active', value: 'Active' },
   { label: 'Archived', value: 'Archived' },
 ]
+const availabilityOptions = ['in stock', 'out of stock', 'preorder', 'available for order', 'discontinued'].map(
+  (value) => ({ label: value.charAt(0).toUpperCase() + value.slice(1), value }),
+)
+const conditionOptions = ['new', 'refurbished', 'used'].map((value) => ({
+  label: value.charAt(0).toUpperCase() + value.slice(1),
+  value,
+}))
 const itemStatusOptions = [
   { label: 'Active', value: 'Active' },
   { label: 'Inactive', value: 'Inactive' },
@@ -626,7 +691,16 @@ onMounted(() => {
 
 watch(
   () => desk.account.value,
-  () => void load(),
+  () => {
+    itemRequest++
+    catalogs.value = []
+    items.value = []
+    selectedCatalogName.value = null
+    catalogEditorOpen.value = false
+    itemEditorOpen.value = false
+    void load()
+  },
+  { flush: 'sync' },
 )
 </script>
 
@@ -636,7 +710,18 @@ watch(
     </template>
 
     <template #actions>
+      <div class="w-40 shrink-0">
+        <AccountSelect inline />
+      </div>
       <Button variant="subtle" icon-left="lucide-refresh-cw" label="Refresh" :loading="loading" @click="load" />
+      <Button
+        variant="subtle"
+        icon-left="lucide-download-cloud"
+        label="Pull from Meta"
+        loading-text="Pulling…"
+        :loading="pulling"
+        @click="pullFromMeta"
+      />
       <Button variant="subtle" icon-left="lucide-plus" label="New Catalog" @click="startCatalog()" />
       <Button variant="solid" theme="green" icon-left="lucide-plus" label="Add Catalog Item" @click="startItem()"/>
     </template>
@@ -646,27 +731,27 @@ watch(
         <NumberCard
           title="Catalogs"
           :value="catalogs.length"
-          color="#047857"
+          color="var(--ink-green-7)"
           :delta-caption="selectedCatalog ? 'Selected: ' + selectedCatalog.catalog_name : 'No catalog selected'"
         />
         <NumberCard
           title="Products"
           :value="totalProductsCount"
-          color="#047857"
+          color="var(--ink-green-7)"
           delta-caption="In the catalog selected on the left"
         />
         <NumberCard
           title="Active products"
           :value="activeProductsCount"
           :target="totalProductsCount"
-          color="#1D4ED8"
+          color="var(--ink-blue-7)"
           delta-caption="Send one product from a conversation"
         />
         <NumberCard
           title="Synced catalogs"
           :value="syncedCatalogsCount"
           :target="catalogs.length"
-          :color="syncStatusLabel === 'Error' ? '#B91C1C' : '#B45309'"
+          :color="syncStatusLabel === 'Error' ? 'var(--ink-red-7)' : 'var(--ink-amber-7)'"
           :delta-caption="'Selected: ' + syncStatusLabel"
         />
       </div>
@@ -678,8 +763,10 @@ watch(
     <DeskEmpty
       v-else-if="!catalogs.length"
       title="No catalogs yet"
-      description="Create a catalog on this site, then send its products from a conversation."
-    />
+      description="Pull the catalogs connected to this WhatsApp number on Meta, or create one here and it is created on Meta."
+    >
+      <Button variant="solid" theme="green" icon-left="lucide-download-cloud" label="Pull from Meta" :loading="pulling" @click="pullFromMeta" />
+    </DeskEmpty>
 
     <!-- Master-Detail Layout -->
     <DeskSplit
@@ -743,14 +830,24 @@ watch(
             :primary-action="{ label: 'Sync again', onClick: () => sync(selectedCatalog.name) }"
           />
           <div class="mt-3 flex flex-wrap items-center gap-2">
-            <Badge :label="'Meta ID ' + (selectedCatalog.meta_catalog_id || 'Not set')" theme="gray" variant="subtle" size="md" />
+            <Badge :label="'Meta ID ' + (selectedCatalog.meta_catalog_id || 'Not on Meta yet')" theme="gray" variant="subtle" size="md" />
+            <Badge
+              :label="selectedCatalog.is_connected ? 'Connected to WhatsApp' : 'Not connected to WhatsApp'"
+              :theme="selectedCatalog.is_connected ? 'green' : 'amber'"
+              variant="subtle"
+              size="md"
+            />
+            <Badge :label="selectedCatalog.is_cart_enabled ? 'Cart on' : 'Cart off'" theme="gray" variant="subtle" size="md" />
             <Badge :label="selectedCatalog.whatsapp_account || 'No account'" theme="gray" variant="subtle" size="md" />
+            <span v-if="selectedCatalog.last_synced_on" class="text-xs text-ink-gray-5">
+              Last synced {{ selectedCatalog.last_synced_on }}
+            </span>
           </div>
           <div class="mt-3 flex flex-wrap items-center gap-2 border-b border-outline-gray-2 pb-4">
             <Button
               variant="subtle"
               icon-left="lucide-refresh-cw"
-              label="Sync catalog"
+              label="Sync with Meta"
               loading-text="Syncing…"
               :loading="busy"
               @click="sync(selectedCatalog.name)"
@@ -792,12 +889,13 @@ watch(
                 <div class="min-w-0 flex-1">
                   <div class="flex items-start justify-between gap-3">
                     <h3 class="min-w-0 truncate text-sm font-semibold text-ink-gray-9">{{ item.item_name }}</h3>
-                    <span class="shrink-0 text-sm font-semibold tabular-nums text-emerald-700">
+                    <span class="shrink-0 text-sm font-semibold tabular-nums text-ink-green-8">
                       {{ formatCurrency(item.price, item.currency) }}
                     </span>
                   </div>
                   <div class="mt-1 flex flex-wrap items-center gap-2">
-                    <Badge :label="item.sku || 'No SKU'" theme="gray" variant="subtle" size="sm" />
+                    <Badge :label="item.meta_retailer_id || item.sku || 'No Retailer ID'" theme="gray" variant="subtle" size="sm" />
+                    <StatusBadge v-if="item.sync_status" :label="item.sync_status" />
                     <Badge
                       :variant="item.status === 'Active' ? 'subtle' : 'outline'"
                       :theme="item.status === 'Active' ? 'green' : 'gray'"
@@ -808,6 +906,9 @@ watch(
                   </div>
                   <p class="mt-2 line-clamp-2 text-xs leading-5 text-ink-gray-6">
                     {{ item.description || 'No product description provided.' }}
+                  </p>
+                  <p v-if="item.sync_status === 'Error' && item.sync_error" class="mt-1 text-xs leading-5 text-ink-red-4">
+                    Meta: {{ item.sync_error }}
                   </p>
                 </div>
               </div>
@@ -827,7 +928,7 @@ watch(
               <span class="lucide-package size-5" />
             </div>
             <h3 class="mt-2 text-sm font-semibold text-ink-gray-9">No Product Items in Collection</h3>
-            <p class="mt-1 text-xs text-ink-gray-5">Add WA Catalog Item records to display products in this catalog.</p>
+            <p class="mt-1 text-xs text-ink-gray-5">Add a product here, or sync with Meta to bring in the catalog's products.</p>
             <Button variant="solid" theme="green" icon-left="lucide-plus" label="Add Catalog Item" @click="startItem()" class="mt-3"/>
           </div>
         </div>
@@ -836,12 +937,30 @@ watch(
 
     <Dialog v-model="catalogEditorOpen" :title="catalogEditorMode === 'edit' ? 'Edit catalog' : 'New catalog'">
       <div class="space-y-3 py-1">
+        <FormControl
+          v-model="catalogForm.whatsapp_account"
+          type="select"
+          label="WhatsApp account"
+          :options="accountOptions"
+          placeholder="Select WhatsApp account"
+          required
+          :disabled="catalogEditorMode === 'edit' || Boolean(currentAccount) || accountOptions.length <= 1"
+        />
         <FormControl v-model="catalogForm.catalog_name" type="text" label="Catalog name" />
-        <p class="text-xs text-ink-gray-5">
-          WhatsApp account: {{ displayTitle(currentAccountLabel) || 'Select a number in the top bar' }}
-        </p>
+        <FormControl
+          v-model="catalogForm.meta_catalog_id"
+          type="text"
+          label="Meta Catalog ID"
+          placeholder="Leave empty to create a new catalog on Meta"
+          :disabled="catalogEditorMode === 'edit' && Boolean(selectedCatalog?.is_connected)"
+        />
         <FormControl v-model="catalogForm.description" type="textarea" label="Description" :rows="3" />
         <FormControl v-model="catalogForm.status" type="select" label="Status" :options="catalogStatusOptions" />
+        <div class="space-y-2 rounded-lg border border-outline-gray-2 p-3">
+          <p class="text-xs text-ink-gray-6">Meta stores these on the WhatsApp number, so every catalog on it shares them.</p>
+          <FormControl v-model="catalogForm.is_catalog_visible" type="checkbox" label="Show catalog in chat" />
+          <FormControl v-model="catalogForm.is_cart_enabled" type="checkbox" label="Let customers add to cart" />
+        </div>
       </div>
       <template #actions>
         <div class="flex w-full items-center justify-between gap-2">
@@ -858,14 +977,34 @@ watch(
     <Dialog v-model="itemEditorOpen" :title="itemEditorMode === 'edit' ? 'Edit item' : 'New catalog item'">
       <div class="space-y-3 py-1">
         <FormControl v-model="itemForm.item_name" type="text" label="Item name" />
-        <FormControl v-model="itemForm.sku" type="text" label="SKU" />
+        <div class="grid grid-cols-2 gap-3">
+          <FormControl v-model="itemForm.sku" type="text" label="SKU" />
+          <FormControl
+            v-model="itemForm.meta_retailer_id"
+            type="text"
+            label="Retailer ID"
+            placeholder="Defaults to SKU"
+          />
+        </div>
         <FormControl v-model="itemForm.description" type="textarea" label="Description" :rows="3" />
         <div class="grid grid-cols-2 gap-3">
           <FormControl v-model="itemForm.price" type="number" label="Price" min="0" step="0.01" />
           <FormControl v-model="itemForm.currency" type="text" label="Currency" />
         </div>
-        <FormControl v-model="itemForm.image" type="text" label="Image" placeholder="https://… or /files/…" />
-        <FormControl v-model="itemForm.status" type="select" label="Status" :options="itemStatusOptions" />
+        <div class="grid grid-cols-2 gap-3">
+          <FormControl v-model="itemForm.availability" type="select" label="Availability" :options="availabilityOptions" />
+          <FormControl v-model="itemForm.condition" type="select" label="Condition" :options="conditionOptions" />
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <FormControl v-model="itemForm.brand" type="text" label="Brand" />
+          <FormControl v-model="itemForm.status" type="select" label="Status" :options="itemStatusOptions" />
+        </div>
+        <FormControl v-model="itemForm.image" type="text" label="Image" placeholder="https://… or /files/… (public file)" />
+        <FormControl v-model="itemForm.image_url" type="text" label="Image URL" placeholder="Filled from Meta on sync" />
+        <FormControl v-model="itemForm.product_url" type="text" label="Product URL" placeholder="Defaults to this site's URL" />
+        <p class="text-xs text-ink-gray-5">
+          Saving sends the product to the Meta catalog. Meta needs a public image link and a Retailer ID.
+        </p>
       </div>
       <template #actions>
         <div class="flex w-full items-center justify-between gap-2">
@@ -930,7 +1069,7 @@ watch(
                 </div>
                 <div class="p-2.5">
                   <h4 class="text-xs font-bold text-ink-gray-9">{{ selectedItemToSend.item_name }}</h4>
-                  <p class="mt-0.5 text-xs font-extrabold text-emerald-800">
+                  <p class="mt-0.5 text-xs font-extrabold text-ink-green-9">
                     {{ formatCurrency(selectedItemToSend.price, selectedItemToSend.currency) }}
                   </p>
                   <p class="mt-0.5 text-[10px] text-ink-gray-5 line-clamp-1">{{ selectedItemToSend.description }}</p>

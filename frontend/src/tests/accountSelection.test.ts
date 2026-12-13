@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { chooseAccount, labelForAccount } from '@/utils/accountSelection'
+import { chooseAccount, defaultWriteAccount, initialCreateAccount, labelForAccount } from '@/utils/accountSelection'
 import type { Account } from '@/types'
 
 const sales = (extra: Partial<Account> = {}): Account => ({
@@ -21,33 +21,33 @@ describe('number dropdown', () => {
     expect(chooseAccount([sales(), other()], 'WhatsApp 0564')).toBe('WhatsApp 0564')
   })
 
-  it('never returns all, even when "all" was saved earlier', () => {
-    expect(chooseAccount([sales({ assigned: true })], 'all')).toBe('WhatsApp 0564')
+  it('defaults to all ("") when "all" or nothing was saved', () => {
+    expect(chooseAccount([sales({ assigned: true })], 'all')).toBe('')
+    expect(chooseAccount([sales({ assigned: true, is_default: true }), other()], null)).toBe('')
   })
 
   it('returns an empty string when there are no numbers', () => {
     expect(chooseAccount([], null)).toBe('')
   })
 
-  it('opens on the assigned number when nothing was saved', () => {
-    expect(chooseAccount([sales({ assigned: true, is_default: true }), other()], null)).toBe('WhatsApp 0564')
+  it('drops a saved number this user can no longer open and falls back to all ("")', () => {
+    expect(chooseAccount([other({ assigned: true })], 'WhatsApp 0564')).toBe('')
   })
 
-  it('prefers the default among several assigned numbers', () => {
-    const accounts = [sales({ assigned: true }), other({ assigned: true, is_default: true })]
-    expect(chooseAccount(accounts, null)).toBe('WhatsApp 1000')
+  it('picks defaultWriteAccount for creation/write flows', () => {
+    expect(defaultWriteAccount([sales({ assigned: true, is_default: true }), other()], null)).toBe('WhatsApp 0564')
+    expect(defaultWriteAccount([sales({ assigned: true }), other({ assigned: true, is_default: true })], null)).toBe('WhatsApp 1000')
+    expect(defaultWriteAccount([other(), sales({ is_default: true })], null)).toBe('WhatsApp 0564')
+    expect(defaultWriteAccount([other(), sales()], null)).toBe('WhatsApp 1000')
+    expect(defaultWriteAccount([sales(), other()], 'WhatsApp 1000')).toBe('WhatsApp 1000')
   })
 
-  it('opens on the default visible number when this user has no assigned number', () => {
-    expect(chooseAccount([other(), sales({ is_default: true })], null)).toBe('WhatsApp 0564')
-  })
-
-  it('opens on the first visible number when none is assigned or default', () => {
-    expect(chooseAccount([other(), sales()], null)).toBe('WhatsApp 1000')
-  })
-
-  it('drops a saved number this user can no longer open', () => {
-    expect(chooseAccount([other({ assigned: true })], 'WhatsApp 0564')).toBe('WhatsApp 1000')
+  it('requires explicit selection in create modals when All Accounts is active with multiple numbers', () => {
+    expect(initialCreateAccount([sales({ is_default: true }), other()], null)).toBe('')
+    expect(initialCreateAccount([sales({ is_default: true }), other()], 'all')).toBe('')
+    expect(initialCreateAccount([sales(), other()], 'WhatsApp 1000')).toBe('WhatsApp 1000')
+    expect(initialCreateAccount([sales()], null)).toBe('WhatsApp 0564')
+    expect(initialCreateAccount([], null)).toBe('')
   })
 
   it('labels the top-bar number by its account name', () => {

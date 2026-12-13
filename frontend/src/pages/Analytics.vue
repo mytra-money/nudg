@@ -6,7 +6,8 @@ import DeskCard from '@/components/desk/DeskCard.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import { useAccountGate } from '@/composables/useAccountGate'
-import { errorText, formatDay, formatTime } from '@/utils/format'
+import { formatDay, formatTime } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { getAnalytics, refreshAnalytics } from '@/services/catalogApi'
 import { useDesk } from '@/stores/desk'
 
@@ -84,12 +85,11 @@ const sampleHistory = [
 ]
 
 const themeColors: Record<string, string> = {
-  blue: '#0369A1',
-  teal: '#075E54',
-  green: '#047857',
-  amber: '#B45309',
-  red: '#B91C1C',
-  purple: '#6D28D9',
+  blue: 'var(--ink-blue-7)',
+  green: 'var(--ink-green-7)',
+  amber: 'var(--ink-amber-7)',
+  red: 'var(--ink-red-7)',
+  violet: 'var(--ink-violet-7)',
 }
 
 const cards = computed(() => {
@@ -108,7 +108,7 @@ const cards = computed(() => {
       value: row.messages_out || 0,
       subtext: 'Free-form & template sends',
       pill: 'Outbound',
-      theme: 'teal',
+      theme: 'green',
     },
     {
       label: 'Delivery Success Rate',
@@ -136,7 +136,7 @@ const cards = computed(() => {
       value: row.campaigns_sent || 0,
       subtext: 'Outbound marketing campaigns',
       pill: 'Broadcasts',
-      theme: 'purple',
+      theme: 'violet',
     },
   ]
 })
@@ -165,7 +165,11 @@ const linkedAccounts = computed(() => desk.inbox.value?.accounts || [])
 const serverBlocked = ref(false)
 const needsAccount = computed(() => live && (linkedAccounts.value.length === 0 || serverBlocked.value))
 
+let analyticsRequest = 0
+
 async function load() {
+  const request = ++analyticsRequest
+  const account = selectedAccount.value || undefined
   if (live && linkedAccounts.value.length === 0) {
     serverBlocked.value = false
     latest.value = null
@@ -183,7 +187,8 @@ async function load() {
       history.value = sampleHistory
       return
     }
-    const payload = await getAnalytics(selectedAccount.value || undefined)
+    const payload = await getAnalytics(account)
+    if (request !== analyticsRequest) return
     if (payload.has_accounts === false) {
       serverBlocked.value = true
       latest.value = null
@@ -204,6 +209,7 @@ async function load() {
     refreshing.value = payload.refreshing
     history.value = payload.history || []
   } catch (caught) {
+    if (request !== analyticsRequest) return
     if (!live) {
       latest.value = sampleLatest
       history.value = sampleHistory
@@ -211,7 +217,7 @@ async function load() {
       error.value = errorText(caught)
     }
   } finally {
-    loading.value = false
+    if (request === analyticsRequest) loading.value = false
   }
 }
 
@@ -253,7 +259,7 @@ function exportCsv() {
   const encodedUri = encodeURI(csvContent)
   const link = document.createElement('a')
   link.setAttribute('href', encodedUri)
-  link.setAttribute('download', `whatsapp_analytics_${new Date().toISOString().slice(0, 10)}.csv`)
+  link.setAttribute('download', `nudg_analytics_${new Date().toISOString().slice(0, 10)}.csv`)
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
@@ -267,7 +273,13 @@ watch(
 
 watch(
   () => desk.account.value,
-  () => void load(),
+  () => {
+    latest.value = null
+    refreshing.value = null
+    history.value = []
+    void load()
+  },
+  { flush: 'sync' },
 )
 
 onMounted(() => {
@@ -303,12 +315,12 @@ onUnmounted(() => window.clearInterval(timer))
     </div>
 
     <!-- State Handlers -->
-    <DeskEmpty v-if="loading && !latest && !needsAccount" kind="loading" title="Loading WhatsApp metrics…" />
+    <DeskEmpty v-if="loading && !latest && !needsAccount" kind="loading" title="Loading analytics metrics…" />
     <DeskEmpty v-else-if="error" kind="error" :message="error" allow-retry @retry="load" />
     <DeskEmpty
       v-else-if="needsAccount"
       kind="account"
-      title="No WhatsApp account linked"
+      title="No channel account linked"
       :description="accountGateDescription"
     />
     <DeskEmpty
@@ -324,7 +336,7 @@ onUnmounted(() => window.clearInterval(timer))
       <!-- Snapshot Status Bar -->
       <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-xs text-ink-gray-5 border-b border-outline-gray-2 pb-3">
         <div class="flex items-center gap-2">
-          <span class="size-2 rounded-full bg-emerald-500" />
+          <span class="size-2 rounded-full bg-surface-green-6" />
           <span>
             Snapshot Date: <strong class="text-ink-gray-8">{{ formatDay(latest.snapshot_date) }}</strong>
           </span>
@@ -410,13 +422,13 @@ onUnmounted(() => window.clearInterval(timer))
             <NumberCard
               title="Delivery success"
               :value="`${deliveryRate}%`"
-              color="#047857"
+              color="var(--ink-green-7)"
               delta-caption="Carrier & Meta handoff rate"
             />
             <NumberCard
               title="SLA window sessions"
               :value="latest.open_conversations"
-              color="#047857"
+              color="var(--ink-green-7)"
               delta-caption="Active customer care sessions"
             />
           </div>
@@ -432,7 +444,7 @@ onUnmounted(() => window.clearInterval(timer))
       <!-- Snapshot History Table -->
       <DeskCard
         title="Snapshot Audit History"
-        description="Historical daily WhatsApp performance snapshots"
+        description="Historical daily messaging & support performance snapshots"
         :padding="false"
         class="[&>div:first-child]:mb-0 [&>div:first-child]:px-4 [&>div:first-child]:py-3"
       >

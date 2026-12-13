@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import requests
 
@@ -360,12 +360,11 @@ class TestOAuthConnectedApp(unittest.TestCase):
 		from types import SimpleNamespace
 		from nudg.integrations.erpnext.service import _client_for_site
 
-		token_doc = SimpleNamespace(
-			access_token="fresh_token_123",
-			get=lambda f: "fresh_token_123",
-			get_password=lambda f: "fresh_token_123",
+		session = SimpleNamespace(token={"access_token": "fresh_token_123"}, request=MagicMock())
+		app_doc = SimpleNamespace(
+			get_active_token=MagicMock(return_value=object()),
+			get_oauth2_session=MagicMock(return_value=session),
 		)
-		app_doc = SimpleNamespace(get_active_token=lambda user=None: token_doc if user == "manager@acme.com" else None)
 		site = SimpleNamespace(
 			account="WA-ACME",
 			site_url="https://erp.acme.com",
@@ -374,22 +373,23 @@ class TestOAuthConnectedApp(unittest.TestCase):
 		)
 
 		with (
+			patch("nudg.integrations.erpnext.service.frappe.db.exists", return_value=True),
 			patch("nudg.integrations.erpnext.service.frappe.get_doc", return_value=app_doc),
 			patch("nudg.integrations.erpnext.service._allow_http", return_value=False),
 			patch("nudg.integrations.erpnext.client.validate_site_url", side_effect=lambda url, **kwargs: "https://erp.acme.com"),
 		):
 			client = _client_for_site(site)
 			self.assertIsNotNone(client)
-			self.assertEqual(client.access_token, "fresh_token_123")
+			self.assertIs(client.oauth_session, session)
+			app_doc.get_active_token.assert_called_once_with(user="manager@acme.com")
+			app_doc.get_oauth2_session.assert_called_once_with(user="manager@acme.com")
 
 	def test_oauth_client_marks_error_on_refresh_failure(self):
 		from types import SimpleNamespace
 		from nudg.integrations.erpnext.service import _client_for_site
 
-		def boom(user=None):
-			raise RuntimeError("invalid_grant")
-
-		app_doc = SimpleNamespace(get_active_token=boom)
+		# Frappe returns None when a refresh fails.
+		app_doc = SimpleNamespace(get_active_token=MagicMock(return_value=None))
 		site = SimpleNamespace(
 			account="WA-ACME",
 			site_url="https://erp.acme.com",
@@ -398,6 +398,7 @@ class TestOAuthConnectedApp(unittest.TestCase):
 		)
 
 		with (
+			patch("nudg.integrations.erpnext.service.frappe.db.exists", return_value=True),
 			patch("nudg.integrations.erpnext.service.frappe.get_doc", return_value=app_doc),
 			patch("nudg.integrations.erpnext.service._mark_oauth_error") as mark_err,
 		):

@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { call } from 'frappe-ui'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import type { IntegrationStatus } from '@/types'
 
 export function isLiveDesk() {

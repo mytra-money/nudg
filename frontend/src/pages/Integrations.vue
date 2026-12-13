@@ -1,55 +1,73 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useRoute } from 'vue-router'
-import { Badge, Button } from 'frappe-ui'
+import { useRoute, useRouter } from 'vue-router'
+import { Badge, Button, ItemListRow, Select, TabButtons } from 'frappe-ui'
 import AccountsView from '@/components/AccountsView.vue'
-import { useDesk } from '@/stores/desk'
+import WebWidgetPanel from '@/components/WebWidgetPanel.vue'
+import StandaloneExternalSites from '@/components/StandaloneExternalSites.vue'
+import DeskCard from '@/components/desk/DeskCard.vue'
+import ExternalSites from '@/pages/ExternalSites.vue'
+import { capabilities, workspaceChannels } from '@/stores/channels'
 
-const desk = useDesk()
 const route = useRoute()
-const showLogs = computed(() => desk.inbox.value?.can_read_logs !== false)
-
-const connectedAccounts = computed(
-  () => (desk.inbox.value?.accounts || []).filter((account) => account.status === 'Active').length,
+const router = useRouter()
+const tabs = computed(() => [
+  { label: 'Connected channels', value: 'channels' },
+  ...(capabilities.value.whatsapp || route.query.tab === 'whatsapp'
+    ? [{ label: capabilities.value.whatsapp ? 'WhatsApp numbers' : 'Set up WhatsApp', value: 'whatsapp' }] : []),
+  ...(capabilities.value.web_widget || route.query.tab === 'widget'
+    ? [{ label: capabilities.value.web_widget ? 'Website Live Chat' : 'Set up website chat', value: 'widget' }] : []),
+  { label: 'Add-ons', value: 'addons' },
+])
+const active = computed(() => route.query.tab === 'legacy' && capabilities.value.whatsapp
+  ? 'legacy' : tabs.value.find((tab) => tab.value === route.query.tab)?.value || 'channels',
 )
-const isAccountsActive = computed(() => route.path === '/integrations' || route.path === '/accounts')
+
+function selectTab(value: unknown) {
+  if (!tabs.value.some((tab) => tab.value === value)) return
+  void router.replace({ path: '/integrations', query: { tab: String(value) } })
+}
 </script>
 
 <template>
   <div class="flex h-full min-h-0 flex-col bg-surface-base">
-    <!-- Sub-navigation Header -->
-    <header class="flex flex-wrap items-center justify-between border-b border-outline-gray-2 bg-surface-base px-4 py-2 sm:px-6">
-      <div class="flex items-center gap-1 sm:gap-2">
-        <Button
-          route="/integrations"
-          size="sm"
-          icon-left="lucide-radio"
-          label="WhatsApp numbers"
-          :variant="isAccountsActive ? 'subtle' : 'ghost'"
-          :theme="isAccountsActive ? 'green' : 'gray'"
-          :data-state="isAccountsActive ? 'active' : undefined"
-        />
-
-        <Button
-          v-if="showLogs"
-          route="/integrations/logs"
-          size="sm"
-          icon-left="lucide-scroll-text"
-          label="Logs"
-          :variant="route.path.includes('/logs') ? 'subtle' : 'ghost'"
-          :theme="route.path.includes('/logs') ? 'green' : 'gray'"
-          :data-state="route.path.includes('/logs') ? 'active' : undefined"
-        />
-      </div>
-
-      <div v-if="!connectedAccounts" class="hidden items-center gap-3 sm:flex">
-        <Badge theme="gray" variant="subtle" label="No WhatsApp account connected" />
-      </div>
+    <header v-if="route.query.setup !== '1'" class="shrink-0 overflow-x-auto border-b border-outline-gray-2 px-4 py-2">
+      <Select class="md:hidden" :model-value="active === 'legacy' ? 'addons' : active" :options="tabs" aria-label="Channel settings" @update:model-value="selectTab" />
+      <TabButtons class="hidden md:flex" :model-value="active === 'legacy' ? 'addons' : active" :options="tabs" aria-label="Channel settings" @update:model-value="selectTab" />
     </header>
-
-    <!-- Main Content Body -->
-    <div class="min-h-0 flex-1">
-      <AccountsView />
+    <div class="min-h-0 flex-1 overflow-y-auto">
+      <AccountsView v-if="active === 'whatsapp'" />
+      <WebWidgetPanel v-else-if="active === 'widget'" />
+      <ExternalSites v-else-if="active === 'legacy'" />
+      <div v-else class="mx-auto max-w-4xl space-y-4 p-4 sm:p-6">
+        <template v-if="active === 'addons'">
+          <StandaloneExternalSites
+            :focus-channel="typeof route.query.channel === 'string' ? route.query.channel : undefined"
+            :focus-type="typeof route.query.type === 'string' ? route.query.type : undefined"
+          />
+          <Button v-if="capabilities.whatsapp" route="/integrations?tab=legacy" variant="ghost" label="Existing WhatsApp site connections" />
+        </template>
+        <DeskCard v-else title="Connected channels" description="Manage all customer channels from one place.">
+          <template #actions><Button route="/get-started" variant="solid" theme="green" label="Add channel" /></template>
+          <p v-if="!workspaceChannels.length" class="text-sm text-ink-gray-6">Connect WhatsApp or add Website Live Chat to get started.</p>
+          <div class="divide-y divide-outline-gray-1">
+            <ItemListRow v-for="channel in workspaceChannels" :key="`${channel.channel_type}:${channel.id}`" size="lg" class="flex-wrap">
+              <template #prefix><span :class="channel.icon" class="size-4" aria-hidden="true" /></template>
+              <span class="block text-sm font-medium">{{ channel.label }}</span>
+              <span class="block text-xs text-ink-gray-6">{{ channel.channel_type === 'whatsapp' ? 'WhatsApp Business' : 'Website Live Chat' }}</span>
+              <template #suffix>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Badge :label="channel.channel_type === 'web_widget' ? 'Widget created' : channel.status" size="sm" />
+                  <Button
+                    :route="{ path: '/integrations', query: { tab: 'addons', channel: channel.id, type: channel.channel_type } }"
+                    label="Add-ons" size="sm" variant="subtle"
+                  />
+                </div>
+              </template>
+            </ItemListRow>
+          </div>
+        </DeskCard>
+      </div>
     </div>
   </div>
 </template>

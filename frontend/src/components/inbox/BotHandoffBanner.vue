@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { Button, toast } from 'frappe-ui'
 import { resumeChatbotHandoff } from '@/services/catalogApi'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import type { BotStatus } from '@/types'
 
 const props = defineProps<{

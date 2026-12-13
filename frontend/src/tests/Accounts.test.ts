@@ -52,12 +52,13 @@ describe('AccountsView', () => {
     await flushPromises()
 
     const content = document.body.textContent || ''
-    expect(content).toContain('Login with Facebook')
-    expect(content).toContain('I already have credentials')
+    expect(content).toContain('Continue with Facebook')
+    expect(content).toContain('Enter existing credentials')
+    expect(document.querySelector('[role="dialog"] input[type="checkbox"]')).toBeNull()
     expect(content).not.toContain('Phone number ID')
 
     const credentials = [...document.querySelectorAll('button')].find((btn) =>
-      btn.textContent?.includes('I already have credentials'),
+      btn.textContent?.includes('Enter existing credentials'),
     )
     expect(credentials).toBeTruthy()
     credentials!.click()

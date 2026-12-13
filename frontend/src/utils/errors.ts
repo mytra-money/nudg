@@ -1,83 +1,73 @@
-/** Format Meta / WhatsApp error payloads for the chat UI.
- * Keeps messages clean, concise, and non-intimidating for customer service agents.
- */
+const FALLBACK = 'Something went wrong. Please try again.'
 
-export function formatErrorMessage(raw?: string | null): string | undefined {
-  if (!raw) return undefined
-  const text = String(raw).trim()
-  if (!text) return undefined
+function describeMetaError(data: unknown): string | undefined {
+  if (Array.isArray(data)) data = data[0]
+  if (!data || typeof data !== 'object') return undefined
+  const root = data as Record<string, unknown>
+  const error = (root.error && typeof root.error === 'object' ? root.error : root) as Record<string, any>
+  if (error.error_user_msg) return String(error.error_user_msg)
+  const details = error.error_data?.details
+  const message = error.message || error.error_user_title || error.title
+  if (message && details && details !== message) return `${message}: ${details}`
+  return message || details ? String(message || details) : undefined
+}
 
+function parseJson(text: string): unknown {
   try {
-    let data: unknown = JSON.parse(text)
-    if (Array.isArray(data)) data = data[0] ?? {}
-    if (!data || typeof data !== 'object') {
-      if (text.includes('190') || text.toLowerCase().includes('authentication')) {
-        return 'Error sending'
-      }
-      return text.length > 50 ? 'Error sending' : text
-    }
-
-    const root = data as Record<string, unknown>
-    const error = (root.error && typeof root.error === 'object' ? root.error : root) as Record<
-      string,
-      unknown
-    >
-    const code = Number(error.code ?? error.error_subcode)
-
-    // Code 190 / OAuthException: Credentials invalid or expired
-    if (code === 190 || String(error.type).toLowerCase() === 'oauthexception') {
-      return 'Error sending'
-    }
-
-    // Code 131047: 24h customer window closed
-    if (code === 131047) {
-      return 'Template required'
-    }
-
-    // Code 131030: Phone number not allowed in sandbox/trial
-    if (code === 131030) {
-      return 'Recipient not in test list'
-    }
-
-    // Rate limit
-    if (code === 80007 || code === 130429) {
-      return 'Rate limit reached'
-    }
-
-    return 'Error sending'
+    return JSON.parse(text)
   } catch {
-    if (text.includes('190') || text.toLowerCase().includes('authentication')) {
-      return 'Error sending'
-    }
-    return text.length > 50 ? 'Error sending' : text
+    return undefined
   }
 }
 
-const RAW_ERROR = /unsupported post request|graph api|developers\.facebook|traceback|\bexception\b|object with id|<!doctype|<html|modulenotfound|https?:\/\/|fbtrace_id|oauthexception|"error"\s*:|"code"\s*:/i
+/** Meta's own reason for a stored WhatsApp error, or the stored text as is. */
+export function formatErrorMessage(raw?: string | null): string | undefined {
+  const text = String(raw ?? '').trim()
+  if (!text) return undefined
+  const start = text.search(/[[{]/)
+  if (start === -1) return text
+  const described = describeMetaError(parseJson(text.slice(start)))
+  if (!described) return text
+  const prefix = text.slice(0, start).trim().replace(/[:\-–]\s*$/, '')
+  return prefix ? `${prefix}: ${described}` : described
+}
 
-function errorParts(error: unknown): string {
-  const parts: string[] = []
-  if (error && typeof error === 'object' && 'messages' in error) {
-    const messages = (error as { messages?: unknown }).messages
-    if (Array.isArray(messages)) {
-      for (const message of messages) {
-        if (message) parts.push(String(message))
-      }
-    }
-  }
-  if (!parts.length && error instanceof Error && error.message) parts.push(error.message)
-  if (!parts.length && typeof error === 'string') parts.push(error)
-  return parts
-    .join(' ')
-    .replace(/<br\s*\/?>/gi, ' ')
+function exceptionLine(traceback: string): string {
+  const lines = traceback.trim().split('\n')
+  return (lines[lines.length - 1] || '').replace(/^(?:[A-Za-z_]\w*\.)+\w+:\s*/, '').trim()
+}
+
+function plain(text: string): string {
+  return text
+    .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/EAA\w+/g, 'EAA[REDACTED]')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
 
-/** Desk-facing text. Keeps a short Frappe message and hides Graph dumps and tracebacks. */
-export function userFacingError(error: unknown, fallback = 'Something went wrong. Try again.'): string {
-  const text = errorParts(error)
-  if (!text || RAW_ERROR.test(text) || text.length > 180) return fallback
-  return text
+/**
+ * The reason a call failed, as Frappe's desk would show it: the `frappe.throw` messages in full,
+ * then the exception line (Frappe only sends tracebacks to System Users), then the fallback.
+ */
+export function errorText(error: unknown, fallback = FALLBACK): string {
+  if (typeof error === 'string') {
+    const text = error.includes('Traceback (most recent call last)') ? exceptionLine(error) : error
+    return formatErrorMessage(plain(text)) || fallback
+  }
+  if (!error || typeof error !== 'object') return fallback
+
+  const { messages, exc, exc_type } = error as { messages?: unknown; exc?: unknown; exc_type?: unknown }
+  const serverMessages = Array.isArray(messages) ? messages.filter(Boolean).map(String) : []
+  if (serverMessages.length) return formatErrorMessage(plain(serverMessages.join('\n'))) || fallback
+  if (typeof exc === 'string' && exc.trim()) {
+    const line = formatErrorMessage(plain(exceptionLine(exc)))
+    if (line) return exc_type && !line.startsWith(String(exc_type)) ? `${exc_type}: ${line}` : line
+  }
+  if (exc_type) return `${fallback} (${exc_type})`
+  if (error instanceof Error && error.message) return formatErrorMessage(plain(error.message)) || fallback
+  return fallback
 }

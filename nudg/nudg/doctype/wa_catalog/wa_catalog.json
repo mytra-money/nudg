@@ -6,7 +6,7 @@
  "engine": "InnoDB",
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-06 12:00:00.000000",
+ "modified": "2026-12-05 15:30:00.000000",
  "modified_by": "Administrator",
  "module": "Nudg",
  "name": "WA Catalog",
@@ -44,7 +44,7 @@
  "autoname": "field:catalog_name",
  "naming_rule": "By fieldname",
  "title_field": "catalog_name",
- "search_fields": "catalog_name,whatsapp_account",
+ "search_fields": "catalog_name,whatsapp_account,meta_catalog_id",
  "fields": [
   {
    "fieldname": "catalog_name",
@@ -59,6 +59,7 @@
    "fieldtype": "Link",
    "options": "WA Account",
    "label": "WhatsApp Account",
+   "reqd": 1,
    "in_list_view": 1,
    "in_standard_filter": 1
   },
@@ -78,7 +79,38 @@
   {
    "fieldname": "meta_catalog_id",
    "fieldtype": "Data",
-   "label": "Meta Catalog ID"
+   "label": "Meta Catalog ID",
+   "description": "Numeric catalog id from Meta Commerce Manager. Leave empty to create the catalog on Meta at the next sync.",
+   "search_index": 1
+  },
+  {
+   "fieldname": "is_connected",
+   "fieldtype": "Check",
+   "label": "Connected to WhatsApp Business Account",
+   "read_only": 1,
+   "default": "0"
+  },
+  {
+   "fieldname": "section_commerce",
+   "fieldtype": "Section Break",
+   "label": "WhatsApp Commerce Settings",
+   "description": "Meta stores these on the phone number of the WhatsApp account, so every catalog on that account shares them."
+  },
+  {
+   "fieldname": "is_catalog_visible",
+   "fieldtype": "Check",
+   "label": "Show Catalog in Chat",
+   "default": "1"
+  },
+  {
+   "fieldname": "column_break_commerce",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "is_cart_enabled",
+   "fieldtype": "Check",
+   "label": "Enable Cart",
+   "default": "1"
   },
   {
    "fieldname": "section_sync",
@@ -92,7 +124,14 @@
    "options": "Not Synced\nPending\nSynced\nError",
    "default": "Not Synced",
    "reqd": 1,
+   "read_only": 1,
    "in_list_view": 1
+  },
+  {
+   "fieldname": "last_synced_on",
+   "fieldtype": "Datetime",
+   "label": "Last Synced On",
+   "read_only": 1
   },
   {
    "fieldname": "column_break_sync",
@@ -101,7 +140,8 @@
   {
    "fieldname": "sync_error",
    "fieldtype": "Small Text",
-   "label": "Sync Error"
+   "label": "Sync Error",
+   "read_only": 1
   },
   {
    "fieldname": "section_detail",
@@ -119,8 +159,14 @@
   "column_break_catalog",
   "status",
   "meta_catalog_id",
+  "is_connected",
+  "section_commerce",
+  "is_catalog_visible",
+  "column_break_commerce",
+  "is_cart_enabled",
   "section_sync",
   "sync_status",
+  "last_synced_on",
   "column_break_sync",
   "sync_error",
   "section_detail",

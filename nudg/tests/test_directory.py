@@ -120,10 +120,11 @@ class TestDirectoryPermissions(unittest.TestCase):
 
 		with (
 			patch("nudg.services.directory._doctype_exists", return_value=True),
+			patch("nudg.services.directory._assert_account", return_value="WA-1"),
 			patch("nudg.services.directory.frappe.db.exists", return_value=True),
 			patch("nudg.services.directory.frappe.get_doc", return_value=MagicMock()),
 			patch("nudg.services.directory.frappe.has_permission", side_effect=allowed),
 			patch("nudg.services.directory.frappe.throw", side_effect=_throw),
 		):
 			with self.assertRaises(frappe.PermissionError):
-				directory.save_recipient_list(name="VIP", list_name="VIP", recipients=[])
+				directory.save_recipient_list(name="VIP", list_name="VIP", whatsapp_account="WA-1", recipients=[])

@@ -27,8 +27,8 @@ const emit = defineEmits<{
 
 const defaults: Record<string, { title: string; description: string }> = {
   account: {
-    title: 'No WhatsApp account connected',
-    description: 'Connect a WhatsApp number before using this page.',
+    title: 'WhatsApp channel required',
+    description: 'Connect a WhatsApp Business number in Workspace Setup to use this feature.',
   },
   empty: {
     title: 'Nothing here yet',

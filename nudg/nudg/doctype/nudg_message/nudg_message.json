@@ -1,0 +1,144 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-07 10:25:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "conversation",
+  "inbox",
+  "direction",
+  "content_type",
+  "column_break_main",
+  "sender_type",
+  "sender_name",
+  "delivery_status",
+  "is_private",
+  "source_id",
+  "section_break_body",
+  "body",
+  "metadata_json"
+ ],
+ "fields": [
+  {
+   "fieldname": "conversation",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Conversation",
+   "options": "Nudg Conversation",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "inbox",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Inbox",
+   "options": "Nudg Inbox",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "default": "Incoming",
+   "fieldname": "direction",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Direction",
+   "options": "Incoming\nOutgoing\nActivity",
+   "reqd": 1
+  },
+  {
+   "default": "text",
+   "fieldname": "content_type",
+   "fieldtype": "Select",
+   "label": "Content Type",
+   "options": "text\nmedia\ntemplate\ninteractive\ncsat\nactivity",
+   "reqd": 1
+  },
+  {
+   "fieldname": "column_break_main",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "Contact",
+   "fieldname": "sender_type",
+   "fieldtype": "Select",
+   "label": "Sender Type",
+   "options": "Contact\nUser\nBot\nSystem"
+  },
+  {
+   "fieldname": "sender_name",
+   "fieldtype": "Data",
+   "label": "Sender Name"
+  },
+  {
+   "default": "Sent",
+   "fieldname": "delivery_status",
+   "fieldtype": "Select",
+   "label": "Delivery Status",
+   "options": "Queued\nSent\nDelivered\nRead\nFailed"
+  },
+  {
+   "default": "0",
+   "fieldname": "is_private",
+   "fieldtype": "Check",
+   "label": "Private Note"
+  },
+  {
+   "fieldname": "source_id",
+   "fieldtype": "Data",
+   "label": "External Source ID",
+   "search_index": 1
+  },
+  {
+   "fieldname": "section_break_body",
+   "fieldtype": "Section Break",
+   "label": "Message"
+  },
+  {
+   "fieldname": "body",
+   "fieldtype": "Long Text",
+   "label": "Body"
+  },
+  {
+   "fieldname": "metadata_json",
+   "fieldtype": "JSON",
+   "label": "Metadata"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-07 10:25:00.000000",
+ "modified_by": "Administrator",
+ "module": "Nudg",
+ "name": "Nudg Message",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp User",
+   "write": 1
+  }
+ ],
+ "sort_field": "creation",
+ "sort_order": "ASC",
+ "states": []
+}

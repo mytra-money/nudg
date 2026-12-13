@@ -122,7 +122,9 @@ class TestSiteVerification(unittest.TestCase):
 		store = RemoteStore("WA-REMOTE", object(), client)
 		frappe.local.flags = frappe._dict()
 		frappe.local.db = MagicMock()
-		frappe.db.get_value.return_value = None
+		frappe.db.get_value.side_effect = lambda doctype, account, field: (
+			"123456789" if field == "phone_id" else None
+		)
 		with patch("nudg.integrations.site_sync.mark_site_unreachable") as mark, \
 			patch("nudg.integrations.site_sync.remember_message") as remember, \
 			patch("nudg.integrations.site_store.frappe.log_error"), \

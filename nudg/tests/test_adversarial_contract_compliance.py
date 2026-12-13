@@ -66,6 +66,9 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 		self.mock_request.method = "POST"
 		self.mock_request.args = {}
 		self.mock_request.get_data.return_value = b""
+		self.mock_request.get_data.side_effect = lambda *, as_text=False: (
+			self.mock_request.get_data.return_value.decode() if as_text else self.mock_request.get_data.return_value
+		)
 		frappe.local.request = self.mock_request
 
 		self.standard_channel_cfg = {
@@ -469,79 +472,20 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 	# 2. INCOMING WEBHOOK EVENT PARSING & STATUS CALLBACK CHALLENGES
 	# =========================================================================
 
-	def test_webhook_incoming_interactive_button_and_list_replies(self):
-		"""Webhook parser properly extracts button_reply and list_reply titles."""
-		# 1. button_reply
-		button_event = {
-			"entry": [{
-				"changes": [{
-					"field": "messages",
-					"value": {
-						"metadata": {"phone_number_id": "999888777"},
-						"contacts": [{"profile": {"name": "Charlie"}, "wa_id": "15551112222"}],
-						"messages": [{
-							"id": "wamid.BTN_REPLY",
-							"from": "15551112222",
-							"timestamp": "1700000001",
-							"type": "interactive",
-							"interactive": {
-								"type": "button_reply",
-								"button_reply": {"id": "btn_sales", "title": "Talk to Sales"},
-							},
-						}],
-					},
-				}]
-			}]
-		}
-		raw_bytes = json.dumps(button_event).encode("utf-8")
-		frappe.local.request.get_data.return_value = raw_bytes
 
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch("nudg.integrations.repository.contact_repo.DeskContactRepository.get_or_create_contact", return_value="C-1"):
-					with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.is_duplicate_message", return_value=False):
-						with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.save_incoming_message") as mock_save:
-							mock_save.return_value = {"record_name": "MSG-B1", "content": "Talk to Sales"}
-							resp = webhook.handler()
-							self.assertEqual(resp, "ok")
-							saved_msg = mock_save.call_args[1]["msg"]
-							self.assertEqual(saved_msg["interactive"]["button_reply"]["title"], "Talk to Sales")
-
-		# 2. list_reply
-		list_event = {
-			"entry": [{
-				"changes": [{
-					"field": "messages",
-					"value": {
-						"metadata": {"phone_number_id": "999888777"},
-						"contacts": [{"profile": {"name": "Dana"}, "wa_id": "15553334444"}],
-						"messages": [{
-							"id": "wamid.LIST_REPLY",
-							"from": "15553334444",
-							"timestamp": "1700000002",
-							"type": "interactive",
-							"interactive": {
-								"type": "list_reply",
-								"list_reply": {"id": "item_premium", "title": "Premium Tier Plan", "description": "Full access"},
-							},
-						}],
-					},
-				}]
-			}]
-		}
-		raw_bytes = json.dumps(list_event).encode("utf-8")
-		frappe.local.request.get_data.return_value = raw_bytes
-
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch("nudg.integrations.repository.contact_repo.DeskContactRepository.get_or_create_contact", return_value="C-2"):
-					with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.is_duplicate_message", return_value=False):
-						with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.save_incoming_message") as mock_save:
-							mock_save.return_value = {"record_name": "MSG-L1", "content": "Premium Tier Plan"}
-							resp = webhook.handler()
-							self.assertEqual(resp, "ok")
-							saved_msg = mock_save.call_args[1]["msg"]
-							self.assertEqual(saved_msg["interactive"]["list_reply"]["title"], "Premium Tier Plan")
+	def test_webhook_retains_button_and_list_payload_for_automation(self):
+		interactive = [
+			{"type": "button_reply", "button_reply": {"id": "btn_sales", "title": "Talk to Sales"}},
+			{"type": "list_reply", "list_reply": {"id": "premium", "title": "Premium plan"}},
+		]
+		payload = {"entry": [{"changes": [{"field": "messages", "value": {
+			"messages": [{"type": "interactive", "interactive": row} for row in interactive],
+		}}]}]}
+		frappe.local.request.get_data.return_value = json.dumps(payload).encode("utf-8")
+		with patch.object(webhook, "_verify_meta_signature"), \
+			patch("whatsapp.whatsapp.webhook._handle_messages"):
+			self.assertEqual(webhook.handler(), "ok")
+		self.assertEqual(frappe.flags.nudg_webhook_payload, payload)
 
 	def test_webhook_incoming_reaction_emoji_and_removal(self):
 		"""Incoming emoji reaction and empty emoji (reaction removal)."""
@@ -556,10 +500,10 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 		# DeskMessageRepository.save_incoming_message handles reaction
 		with patch.object(DeskMessageRepository, "is_self_hosted", return_value=False):
 			with patch("frappe.db.exists", return_value=False):
-				with patch("frappe.publish_realtime") as mock_pub:
+				with patch("nudg.integrations.repository.message_repo.publish_account_event") as mock_pub:
 					res = DeskMessageRepository.save_incoming_message("Main Channel", add_reaction, "Contact-1")
 					self.assertEqual(res["content"], "❤️")
-					pub_data = mock_pub.call_args[0][1]
+					pub_data = mock_pub.call_args.args[2]
 					self.assertEqual(pub_data["content"], "❤️")
 
 		# Remove reaction (emoji is empty string)
@@ -634,109 +578,46 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 							self.assertFalse(updated)
 							mock_set_value.assert_not_called()
 
-	def test_webhook_status_failed_callback_handling(self):
-		"""Failed status callback updates message to Failed and captures error details."""
-		errors_payload = [
-			{
-				"code": 131026,
-				"title": "Message undeliverable",
-				"message": "Message undeliverable",
-				"error_data": {"details": "Recipient phone number not on allowlist"},
-			}
-		]
-		raw_event = {
-			"entry": [{
-				"changes": [{
-					"field": "messages",
-					"value": {
-						"metadata": {"phone_number_id": "999888777"},
-						"statuses": [{
-							"id": "wamid.FAILED_MSG_1",
-							"status": "failed",
-							"timestamp": "1700000010",
-							"recipient_id": "15551234567",
-							"errors": errors_payload,
-						}],
-					},
-				}]
-			}]
-		}
-		raw_bytes = json.dumps(raw_event).encode("utf-8")
-		frappe.local.request.get_data.return_value = raw_bytes
 
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch.object(DeskMessageRepository, "update_message_status") as mock_update:
-					resp = webhook.handler()
-					self.assertEqual(resp, "ok")
-					mock_update.assert_called_once_with(
-						message_id="wamid.FAILED_MSG_1",
-						new_status_raw="failed",
-						timestamp="1700000010",
-						errors=errors_payload,
-					)
+	def test_webhook_status_failed_callback_handling(self):
+		from whatsapp.whatsapp import webhook as official
+
+		status = {"id": "wamid.FAILED", "status": "failed", "errors": [{"code": 131026}]}
+		value = {"metadata": {"phone_number_id": "100"}, "statuses": [status]}
+		with patch("frappe.db.get_value", return_value="WA-1"), \
+			patch.object(official, "_update_message_status") as update:
+			official._handle_messages(value)
+		update.assert_called_once_with(status, "WA-1")
+
 
 	def test_webhook_batch_messages_and_statuses_in_single_entry(self):
-		"""Payload with multiple messages and multiple statuses processes all items."""
-		batch_event = {
-			"entry": [{
-				"changes": [{
-					"field": "messages",
-					"value": {
-						"metadata": {"phone_number_id": "999888777"},
-						"contacts": [{"profile": {"name": "Multi User"}}],
-						"messages": [
-							{"id": "wamid.BATCH_M1", "from": "15551111111", "type": "text", "text": {"body": "First"}},
-							{"id": "wamid.BATCH_M2", "from": "15552222222", "type": "text", "text": {"body": "Second"}},
-						],
-						"statuses": [
-							{"id": "wamid.BATCH_S1", "status": "delivered"},
-							{"id": "wamid.BATCH_S2", "status": "read"},
-						],
-					},
-				}]
-			}]
-		}
-		raw_bytes = json.dumps(batch_event).encode("utf-8")
-		frappe.local.request.get_data.return_value = raw_bytes
+		from whatsapp.whatsapp import webhook as official
 
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch.object(webhook, "_process_incoming_message") as mock_msg:
-					with patch.object(webhook, "_process_status_update") as mock_stat:
-						resp = webhook.handler()
-						self.assertEqual(resp, "ok")
-						self.assertEqual(mock_msg.call_count, 2)
-						self.assertEqual(mock_stat.call_count, 2)
+		value = {
+			"metadata": {"phone_number_id": "100"},
+			"messages": [{"id": "m1"}, {"id": "m2"}],
+			"statuses": [{"id": "s1"}, {"id": "s2"}],
+		}
+		with patch("frappe.db.get_value", return_value="WA-1"), \
+			patch.object(official, "_create_incoming_message") as incoming, \
+			patch.object(official, "_update_message_status") as status:
+			official._handle_messages(value)
+		self.assertEqual(incoming.call_count, 2)
+		self.assertEqual(status.call_count, 2)
 
 	# =========================================================================
 	# 3. CONCURRENCY, DEDUPLICATION & CONSENT CHALLENGES
 	# =========================================================================
 
+
 	def test_deduplication_under_rapid_sequential_delivery(self):
-		"""Same wamid arriving sequentially is filtered by is_duplicate_message."""
-		wamid = "wamid.DUPLICATE_SEQUENTIAL_123"
+		from whatsapp.whatsapp import webhook as official
 
-		# First call: not in DB -> processed
-		with patch.object(DeskMessageRepository, "is_duplicate_message", side_effect=[False, True]):
-			with patch.object(DeskMessageRepository, "save_incoming_message") as mock_save:
-				with patch.object(DeskContactRepository, "get_or_create_contact", return_value="C1"):
-					# First delivery
-					webhook._process_incoming_message(
-						{"id": wamid, "from": "15550001111", "type": "text", "text": {"body": "Hi"}},
-						None,
-						{},
-					)
-					self.assertEqual(mock_save.call_count, 1)
-
-					# Second duplicate delivery
-					webhook._process_incoming_message(
-						{"id": wamid, "from": "15550001111", "type": "text", "text": {"body": "Hi"}},
-						None,
-						{},
-					)
-					# Remains 1 because duplicate was skipped
-					self.assertEqual(mock_save.call_count, 1)
+		message = {"id": "wamid.REPEATED", "from": "15550001111"}
+		with patch.object(official, "_is_duplicate_delivery", return_value=True), \
+			patch.object(official, "get_or_create_profile") as profile:
+			official._create_incoming_message(message, "WA-1")
+		profile.assert_not_called()
 
 	def test_concurrent_payload_race_condition_demonstration(self):
 		"""CONCURRENCY CHALLENGE: In-memory race window between check and save.
@@ -777,37 +658,23 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 		else:
 			self.assertIn("SKIPPED", results)
 
-	def test_contact_consent_stop_keywords_exhaustive(self):
-		"""All specified opt-out keywords trigger consent opt-out."""
-		keywords = ["STOP", "stop", "Stop ", "\nUNSUBSCRIBE\t", "cancel", "END", "QUIT", "ARRET", "OPTOUT"]
 
-		for kw in keywords:
-			with patch.object(DeskContactRepository, "update_consent") as mock_consent:
-				with patch.object(DeskMessageRepository, "save_incoming_message", return_value={"record_name": "M", "content": kw}):
-					with patch.object(DeskContactRepository, "get_or_create_contact", return_value="C-TEST"):
-						with patch.object(DeskMessageRepository, "is_duplicate_message", return_value=False):
-							webhook._process_incoming_message(
-								{"id": f"wamid.OPT_{kw[:3]}", "from": "1555000", "type": "text", "text": {"body": kw}},
-								None,
-								{},
-							)
-							mock_consent.assert_called_once_with("C-TEST", "Opted-Out", reason="STOP keyword")
+	def test_contact_consent_stop_keywords_exhaustive(self):
+		from nudg.services.consent import handle_incoming_consent
+
+		for keyword in ["STOP", "stop", "Stop ", "\nUNSUBSCRIBE\t", "cancel", "END", "QUIT", "ARRET", "OPTOUT"]:
+			with patch.object(DeskContactRepository, "update_consent") as update:
+				handle_incoming_consent("C-TEST", keyword, None, send_acknowledgment=False)
+			update.assert_called_once_with("C-TEST", "Opted-Out", reason="STOP keyword")
+
 
 	def test_contact_consent_start_keywords_exhaustive(self):
-		"""All specified opt-in keywords trigger consent opt-in."""
-		keywords = ["START", "start", "Start ", "\nUNSTOP\t", "OPTIN"]
+		from nudg.services.consent import handle_incoming_consent
 
-		for kw in keywords:
-			with patch.object(DeskContactRepository, "update_consent") as mock_consent:
-				with patch.object(DeskMessageRepository, "save_incoming_message", return_value={"record_name": "M", "content": kw}):
-					with patch.object(DeskContactRepository, "get_or_create_contact", return_value="C-TEST"):
-						with patch.object(DeskMessageRepository, "is_duplicate_message", return_value=False):
-							webhook._process_incoming_message(
-								{"id": f"wamid.OPTIN_{kw[:3]}", "from": "1555000", "type": "text", "text": {"body": kw}},
-								None,
-								{},
-							)
-							mock_consent.assert_called_once_with("C-TEST", "Opted-In", reason="START keyword")
+		for keyword in ["START", "start", "Start ", "\nUNSTOP\t", "OPTIN"]:
+			with patch.object(DeskContactRepository, "update_consent") as update:
+				handle_incoming_consent("C-TEST", keyword, None, send_acknowledgment=False)
+			update.assert_called_once_with("C-TEST", "Opted-In", reason="START keyword")
 
 	def test_contact_consent_missing_column_on_wa_profile_safe(self):
 		"""When WA Profile does not have consent_status column, update_consent handles gracefully."""
@@ -881,26 +748,29 @@ class TestAdversarialContractCompliance(unittest.TestCase):
 		secret = "super_webhook_secret_key"
 		body = b'{"entry": []}'
 		correct_hash = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+		self.mock_request.get_data.return_value = body
+		frappe.local.db.get_single_value.return_value = secret
 
 		with patch("frappe.get_request_header", return_value=f"sha256={correct_hash}"):
 			# Valid hash does not throw
-			webhook._verify_signature(body, secret)
+			webhook._verify_meta_signature()
 
 		# Tampered hash
 		tampered_hash = correct_hash[:-1] + ("0" if correct_hash[-1] != "0" else "1")
 		with patch("frappe.get_request_header", return_value=f"sha256={tampered_hash}"):
 			with self.assertRaises(frappe.AuthenticationError):
-				webhook._verify_signature(body, secret)
+				webhook._verify_meta_signature()
 
 	def test_webhook_missing_signature_header_throws_auth_error(self):
 		"""Missing or improperly prefixed X-Hub-Signature-256 throws AuthenticationError."""
+		frappe.local.db.get_single_value.return_value = "secret"
 		with patch("frappe.get_request_header", return_value=""):
 			with self.assertRaises(frappe.AuthenticationError):
-				webhook._verify_signature(b"data", "secret")
+				webhook._verify_meta_signature()
 
 		with patch("frappe.get_request_header", return_value="malformed_prefix_12345"):
 			with self.assertRaises(frappe.AuthenticationError):
-				webhook._verify_signature(b"data", "secret")
+				webhook._verify_meta_signature()
 
 
 if __name__ == "__main__":

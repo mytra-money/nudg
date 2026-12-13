@@ -13,14 +13,6 @@ _FIELDS = (
 	"default_response",
 	"business_hours_only",
 	"out_of_hours_message",
-	"enable_ai",
-	"ai_provider",
-	"ai_model",
-	"ai_max_tokens",
-	"ai_temperature",
-	"ai_include_history",
-	"ai_history_limit",
-	"ai_system_prompt",
 	"session_timeout_minutes",
 	"log_conversations",
 )
@@ -60,14 +52,9 @@ def execute():
 		for field in _FIELDS:
 			if data.get(field) not in (None, ""):
 				doc.set(field, data[field])
-		if doc.enable_ai and not data.get("ai_api_key"):
-			doc.enable_ai = 0
 		_append_children(doc, "WA Business Hours", "business_hours", ("day", "enabled", "start_time", "end_time"))
 		_append_children(doc, "WA Excluded Number", "excluded_numbers", ("phone_number", "reason"))
 		if doc.business_hours_only and not doc.business_hours:
 			doc.business_hours_only = 0
 		doc.insert(ignore_permissions=True)
-		secret = data.get("ai_api_key")
-		if secret:
-			frappe.db.sql("update `tabWA Chatbot` set ai_api_key = %s where name = %s", (secret, doc.name))
-	frappe.db.sql("delete from `tabSingles` where doctype = 'WA Chatbot'")
+	frappe.db.delete("Singles", {"doctype": "WA Chatbot", "field": ["in", (*_FIELDS, "whatsapp_account")]})

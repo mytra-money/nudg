@@ -10,6 +10,7 @@ app_icon_route = "/nudg"
 
 app_include_js = ["/assets/nudg/js/nudg_navbar.js"]
 app_include_css = ["/assets/nudg/css/nudg_navbar.css"]
+web_include_js = ["/assets/nudg/js/nudg_web_embed.js"]
 
 doctype_js = {
 	"WA Account": "public/js/wa_account.js",
@@ -24,6 +25,10 @@ doctype_js = {
 # Frappe v16+ target with official frappe/whatsapp integration
 required_apps = ["whatsapp"]
 
+extend_doctype_class = {
+	"WA Message": ["nudg.integrations.whatsapp.adapter.WAMessageMediaQuoteMixin"],
+}
+
 add_to_apps_screen = [
 	{
 		"name": "nudg",
@@ -34,9 +39,12 @@ add_to_apps_screen = [
 	}
 ]
 
+home_page = "index"
+
 website_route_rules = [
 	{"from_route": "/nudg/<path:app_path>", "to_route": "nudg"},
 	{"from_route": "/nudg", "to_route": "nudg"},
+	{"from_route": "/nudg-widget", "to_route": "nudg_widget"},
 ]
 
 after_install = "nudg.install.after_install"
@@ -55,46 +63,59 @@ user_invitation = {
 
 permission_query_conditions = {
 	"WA Profile": "nudg.security.get_tenant_conversation_query",
+	"WA Message": "nudg.security.get_tenant_message_query",
 	"UTM Campaign": "nudg.security.get_tenant_campaign_query",
 	"WA Quick Reply": "nudg.security.get_tenant_quick_reply_query",
 	"WA Catalog": "nudg.security.get_tenant_catalog_query",
 	"WA Catalog Item": "nudg.security.get_tenant_catalog_item_query",
 	"WA Template": "nudg.security.get_tenant_template_query",
+	"WA Flow": "nudg.security.get_tenant_flow_query",
 	"WA Bulk Message": "nudg.security.get_tenant_bulk_query",
 	"WA Campaign": "nudg.security.get_tenant_whatsapp_campaign_query",
 	"WA Recipient List": "nudg.security.get_tenant_recipient_list_query",
 	"WA Chatbot": "nudg.security.get_tenant_chatbot_query",
 	"WA Keyword Reply": "nudg.security.get_tenant_keyword_query",
-	"WA AI Context": "nudg.security.get_tenant_ai_context_query",
 	"WA Chatbot Session": "nudg.security.get_tenant_session_query",
 	"WA Agent Transfer": "nudg.security.get_tenant_transfer_query",
+	"Nudg Inbox": "nudg.security.get_tenant_inbox_query",
+	"Nudg Company": "nudg.security.get_tenant_company_query",
+	"Nudg External Site": "nudg.security.get_tenant_external_site_query",
+	"Nudg Conversation": "nudg.security.get_tenant_nudg_conversation_query",
+	"Nudg Message": "nudg.security.get_tenant_nudg_message_query",
 }
 
 has_permission = {
 	"WA Profile": "nudg.security.has_tenant_permission",
+	"WA Message": "nudg.security.has_message_permission",
 	"UTM Campaign": "nudg.security.has_tenant_permission",
 	"WA Quick Reply": "nudg.security.has_tenant_permission",
 	"WA Catalog": "nudg.security.has_tenant_permission",
 	"WA Catalog Item": "nudg.security.has_tenant_permission",
 	"WA Template": "nudg.security.has_tenant_permission",
+	"WA Flow": "nudg.security.has_tenant_permission",
 	"WA Bulk Message": "nudg.security.has_tenant_permission",
 	"WA Campaign": "nudg.security.has_tenant_permission",
 	"WA Recipient List": "nudg.security.has_tenant_permission",
 	"WA Chatbot": "nudg.security.has_tenant_permission",
 	"WA Keyword Reply": "nudg.security.has_tenant_permission",
-	"WA AI Context": "nudg.security.has_tenant_permission",
 	"WA Chatbot Session": "nudg.security.has_tenant_permission",
 	"WA Agent Transfer": "nudg.security.has_tenant_permission",
+	"Nudg Inbox": "nudg.security.has_nudg_inbox_permission",
+	"Nudg Company": "nudg.security.has_company_permission",
+	"Nudg External Site": "nudg.security.has_external_site_permission",
+	"Nudg Conversation": "nudg.security.has_nudg_inbox_permission",
+	"Nudg Message": "nudg.security.has_nudg_inbox_permission",
 }
 
 export_python_type_annotations = True
 
-# Meta may be pointed at the official webhook. This wrapper keeps the raw
-# payload for chatbot button ids and WhatsApp Flow replies, then calls it.
 override_whitelisted_methods = {
 	"whatsapp.whatsapp.webhook.handler": "nudg.integrations.webhook.handler",
-	"whatsapp.whatsapp.api.messages.send_message": "nudg.integrations.site_store.send_message",
-	"whatsapp.whatsapp.api.messages.send_template": "nudg.integrations.site_store.send_template_message",
+	"whatsapp.whatsapp.api.messages.send_message": "nudg.integrations.whatsapp.scoped_api.send_message",
+	"whatsapp.whatsapp.api.messages.send_template": "nudg.integrations.whatsapp.scoped_api.send_template_message",
+	"whatsapp.whatsapp.api.messages.send_flow": "nudg.integrations.whatsapp.scoped_api.send_flow",
+	"whatsapp.whatsapp.api.messages.get_messages": "nudg.integrations.whatsapp.scoped_api.get_reference_messages",
+	"whatsapp.whatsapp.api.messages.get_conversation": "nudg.integrations.whatsapp.scoped_api.get_conversation",
 }
 
 extend_bootinfo = ["nudg.desk_access.extend_bootinfo"]
@@ -107,9 +128,9 @@ doc_events = {
 		],
 	},
 	"WA Account": {
+		"before_insert": "nudg.security.bind_company_on_create",
 		"validate": [
 			"nudg.integrations.embedded_signup.lock_embedded_signup_account",
-			"nudg.integrations.erpnext.service.validate_account_site",
 		],
 		"before_rename": "nudg.integrations.embedded_signup.block_embedded_signup_rename",
 		"after_insert": [
@@ -117,7 +138,10 @@ doc_events = {
 			"nudg.security.mark_first_account_default",
 		],
 		"on_update": "nudg.security.on_wa_account_change",
-		"on_trash": "nudg.security.on_wa_account_change",
+		"on_trash": [
+			"nudg.integrations.site_sync.clear_delivery_updates",
+			"nudg.security.on_wa_account_change",
+		],
 	},
 	"WA Template": {
 		"on_update": "nudg.security.on_template_change",
@@ -130,7 +154,23 @@ doc_events = {
 	"User Invitation": {
 		"before_insert": "nudg.invitations.prepare_nudg_invitation",
 	},
+	"Nudg Inbox": {
+		"before_insert": "nudg.security.bind_company_on_create",
+		"on_update": "nudg.security.on_nudg_inbox_change",
+		"on_trash": "nudg.security.on_nudg_inbox_change",
+	},
+	"Nudg External Site": {
+		"before_insert": "nudg.security.bind_company_on_create",
+	},
+	"Nudg Company": {
+		"on_update": "nudg.security.on_nudg_company_change",
+		"on_trash": "nudg.security.on_nudg_company_change",
+	},
+	"WA Settings": {"validate_share": "nudg.security.prevent_restricted_document_sharing"},
+	"WA Signup Settings": {"validate_share": "nudg.security.prevent_restricted_document_sharing"},
+	"WA AI Context": {"validate_share": "nudg.security.prevent_restricted_document_sharing"},
 	"WA Profile": {
+		"validate": "nudg.security.lock_profile_identity",
 		"on_update": "nudg.services.assignments.on_conversation_update",
 	},
 	"WA Message": {
@@ -154,6 +194,7 @@ scheduler_events = {
 		"* * * * *": [
 			"nudg.services.campaigns.check_and_run_scheduled_campaigns",
 			"nudg.services.bulk.process_scheduled_bulk_messages",
+			"nudg.integrations.site_sync.retry_delivery_updates",
 		],
 		"*/5 * * * *": [
 			"nudg.services.delivery.enqueue_fail_stuck_outgoing",
@@ -162,5 +203,6 @@ scheduler_events = {
 	},
 	"hourly": [
 		"nudg.chatbot.session_manager.cleanup_expired_sessions",
+		"nudg.integrations.whatsapp.catalog_adapter.pull_all_accounts",
 	],
 }

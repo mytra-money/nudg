@@ -165,6 +165,7 @@ class TestAdversarialCampaignVariables(unittest.TestCase):
 			"name": "CAMP_ADV_TEST",
 			"status": "Scheduled",
 			"template": "promo_template",
+			"whatsapp_account": "WA-1",
 			"sent_count": 0,
 			"failed_count": 0,
 			"delivered_count": 0,
@@ -174,6 +175,10 @@ class TestAdversarialCampaignVariables(unittest.TestCase):
 		})
 
 		with patch("frappe.get_doc", return_value=campaign_doc), \
+			 patch("frappe.db.get_value", return_value=frappe._dict(
+				 status="Approved", whatsapp_account="WA-1", language="en"
+			 )), \
+			 patch("nudg.services.campaigns.get_connector", return_value=None), \
 			 patch("frappe.has_permission", return_value=True), \
 			 patch("nudg.services.campaigns.check_recipient_consent", return_value=True), \
 			 patch("nudg.integrations.whatsapp.adapter.send_template", return_value="MSG_OK") as mock_send, \
@@ -257,8 +262,6 @@ class TestAdversarialOptOutSuppression(unittest.TestCase):
 			("  sTaRt!  ", "START"),
 			("UNSTOP", "UNSTOP"),
 			("SUBSCRIBE", "SUBSCRIBE"),
-			("  yes  ", "YES"),
-			("YES!", "YES"),
 		]
 		for input_text, expected_kw in cases:
 			status, kw = consent.evaluate_consent_keyword(input_text)
@@ -273,6 +276,8 @@ class TestAdversarialOptOutSuppression(unittest.TestCase):
 			"Stop by tomorrow at 5pm",
 			"Non-stop service",
 			"Wait a second",
+			"  yes  ",
+			"YES!",
 			"",
 			None,
 			"   ",
@@ -297,6 +302,7 @@ class TestAdversarialOptOutSuppression(unittest.TestCase):
 			"name": "CAMP-MULTI-TEST",
 			"status": "Scheduled",
 			"template": "promo_template",
+			"whatsapp_account": "WA-1",
 			"sent_count": 0,
 			"failed_count": 0,
 			"delivered_count": 0,
@@ -309,10 +315,14 @@ class TestAdversarialOptOutSuppression(unittest.TestCase):
 			"save": MagicMock(),
 		})
 
-		def fake_check_consent(profile=None, phone_number=None):
-			return profile != "prof_opted_out" and phone_number != "+2222"
+		def fake_check_consent(profile=None, phone_number=None, account=None):
+			return account == "WA-1" and profile != "prof_opted_out" and phone_number != "+2222"
 
 		with patch("frappe.get_doc", return_value=campaign_doc), \
+			 patch("frappe.db.get_value", return_value=frappe._dict(
+				 status="Approved", whatsapp_account="WA-1", language="en"
+			 )), \
+			 patch("nudg.services.campaigns.get_connector", return_value=None), \
 			 patch("frappe.has_permission", return_value=True), \
 			 patch("nudg.services.campaigns.check_recipient_consent", side_effect=fake_check_consent), \
 			 patch("nudg.integrations.whatsapp.adapter.send_template", return_value="MSG-001") as mock_send, \
@@ -326,7 +336,7 @@ class TestAdversarialOptOutSuppression(unittest.TestCase):
 
 			# Recipient 2 must be Skipped: Opted Out
 			self.assertEqual(campaign_doc.recipients[1].status, "Skipped: Opted Out")
-			self.assertIn("opted out", campaign_doc.recipients[1].error_message.lower())
+			self.assertIn("no active whatsapp opt-in", campaign_doc.recipients[1].error_message.lower())
 
 			# Adapter should be called exactly twice (never for recipient 2)
 			self.assertEqual(mock_send.call_count, 2)
@@ -482,11 +492,14 @@ class TestAdversarialRoundRobin(unittest.TestCase):
 		"""When only one agent exists, all conversations are sequentially assigned to that agent."""
 		single_agent = "solo_agent@example.com"
 		with patch("nudg.services.assignments.get_eligible_desk_agents", return_value=[single_agent]), \
+			 patch("nudg.services.assignments.get_user_wa_accounts", return_value=["WA-1"]), \
+			 patch("nudg.services.assignments._notify_inbox"), \
 			 patch("nudg.services.assignments._sync_todo"), \
-			 patch("frappe.publish_realtime"):
+			 patch("nudg.services.assignments.publish_account_event"):
 
 			for i in range(5):
 				conv = MagicMock()
+				conv.get.side_effect = lambda field: "WA-1" if field == "whatsapp_account" else None
 				conv.name = f"CONV_SOLO_{i}"
 				conv.profile = f"prof_{i}"
 				conv.assignee = None
@@ -522,6 +535,7 @@ class TestAdversarialRoundRobin(unittest.TestCase):
 
 		def make_conv(idx):
 			c = MagicMock()
+			c.get.side_effect = lambda field: "WA-1" if field == "whatsapp_account" else None
 			c.name = f"CONV_CONCURRENT_{idx}"
 			c.profile = f"prof_concurrent_{idx}"
 			c.assignee = None
@@ -539,9 +553,11 @@ class TestAdversarialRoundRobin(unittest.TestCase):
 			return assignments.auto_assign_round_robin(conv_doc)
 
 		with patch("nudg.services.assignments.get_eligible_desk_agents", return_value=agents), \
+			 patch("nudg.services.assignments.get_user_wa_accounts", return_value=["WA-1"]), \
+			 patch("nudg.services.assignments._notify_inbox"), \
 			 patch("nudg.services.assignments._sync_todo"), \
 			 patch("frappe.get_all", return_value=[]), \
-			 patch("frappe.publish_realtime"):
+			 patch("nudg.services.assignments.publish_account_event"):
 
 			with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
 				futures = [executor.submit(runner, c) for c in conversations]
@@ -556,6 +572,7 @@ class TestAdversarialRoundRobin(unittest.TestCase):
 		"""Vulnerability check: corrupt/unparseable last_assigned_on values in database must not crash routing."""
 		agents = ["agent_a@example.com", "agent_b@example.com"]
 		conv = MagicMock()
+		conv.get.side_effect = lambda field: "WA-1" if field == "whatsapp_account" else None
 		conv.name = "CONV_CORRUPT"
 		conv.profile = "prof_corrupt"
 		conv.assignee = None
@@ -569,8 +586,10 @@ class TestAdversarialRoundRobin(unittest.TestCase):
 		}
 
 		with patch("nudg.services.assignments.get_eligible_desk_agents", return_value=agents), \
+			 patch("nudg.services.assignments.get_user_wa_accounts", return_value=["WA-1"]), \
+			 patch("nudg.services.assignments._notify_inbox"), \
 			 patch("nudg.services.assignments._sync_todo"), \
-			 patch("frappe.publish_realtime"):
+			 patch("nudg.services.assignments.publish_account_event"):
 
 			try:
 				res = assignments.auto_assign_round_robin(conv)

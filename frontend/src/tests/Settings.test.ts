@@ -64,4 +64,17 @@ describe('SettingsView', () => {
     expect(wrapper.text()).toContain('Meta Verified Business')
     expect(wrapper.text()).toContain('Tier 1 · 10,000 unique recipients / 24h')
   })
+
+  it('opens the requested workspace section and falls back for an unknown section', async () => {
+    const wrapper = mount(SettingsView, { props: { tab: 'routing' } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Assignment rules')
+
+    await wrapper.setProps({ tab: 'profile' })
+    expect(wrapper.text()).toContain('Meta Verified Business')
+
+    await wrapper.setProps({ tab: 'unknown' })
+    expect(wrapper.text()).toContain('Welcome & Inquiry Greeting')
+  })
 })

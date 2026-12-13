@@ -95,9 +95,11 @@ def on_template_change(doc=None, method=None) -> None:
 
 
 def on_user_permission_change(doc=None, method=None) -> None:
-	if getattr(doc, "allow", None) != "WA Account":
-		return
-	clear_account_caches(getattr(doc, "user", None))
+	allow = getattr(doc, "allow", None)
+	if allow == "WA Account":
+		clear_account_caches(getattr(doc, "user", None))
+	elif allow == "Nudg Company":
+		clear_company_caches(getattr(doc, "user", None))
 
 
 def get_user_wa_accounts(user: str | None = None) -> list[str]:
@@ -113,14 +115,7 @@ def get_user_wa_accounts(user: str | None = None) -> list[str]:
 	if user in ("Guest", None):
 		return []
 
-	cache_key = f"nudg:wa-accounts:{user}"
-	cached = cache_get(cache_key)
-	if isinstance(cached, list):
-		return list(cached)
-
-	accounts = _query_user_wa_accounts(user)
-	cache_set(cache_key, accounts, 120)
-	return accounts
+	return _query_user_wa_accounts(user)
 
 
 def _query_user_wa_accounts(user: str) -> list[str]:
@@ -144,19 +139,6 @@ def _query_user_wa_accounts(user: str) -> list[str]:
 	for acc in accounts or []:
 		if acc and frappe.db.exists("WA Account", acc):
 			valid.append(acc)
-
-	# If the user has no explicit user permission yet, but is creator/owner of accounts
-	if not valid:
-		owned = frappe.get_all(
-			"WA Account",
-			filters={"owner": user},
-			pluck="name",
-		)
-		for acc in owned or []:
-			if not isinstance(acc, str) or not acc.strip():
-				continue
-			if ensure_account_user_permission(acc, user):
-				valid.append(acc)
 
 	return valid
 
@@ -200,6 +182,8 @@ def undo_autoselected_default(doc, method=None) -> None:
 	"""
 	name = getattr(doc, "name", None)
 	if not name or not frappe.db.exists("DocType", "WA Settings"):
+		return
+	if not frappe.get_meta("WA Settings").has_field("default_account"):
 		return
 	if frappe.db.get_single_value("WA Settings", "default_account") != name:
 		return
@@ -299,7 +283,7 @@ def get_default_account(user: str | None = None) -> str | None:
 	if marked:
 		return marked
 
-	if frappe.db.exists("DocType", "WA Settings"):
+	if frappe.db.exists("DocType", "WA Settings") and frappe.get_meta("WA Settings").has_field("default_account"):
 		default_acc = frappe.db.get_single_value("WA Settings", "default_account")
 		if default_acc and default_acc in user_accounts:
 			return default_acc
@@ -319,10 +303,6 @@ def is_account_manager(account: str, user: str | None = None) -> bool:
 
 	if not account or not frappe.db.exists("WA Account", account):
 		return False
-
-	owner = frappe.db.get_value("WA Account", account, "owner")
-	if owner and owner == user:
-		return True
 
 	if "WhatsApp Manager" in roles:
 		return account in get_user_wa_accounts(user)
@@ -436,6 +416,81 @@ def get_tenant_conversation_query(user: str | None = None) -> str:
 	return _account_query_for("WA Profile", "whatsapp_account", user)
 
 
+def lock_profile_identity(doc: Any, method=None) -> None:
+	"""Keep a conversation's existing messages and consent on the original account and phone."""
+	previous = doc.get_doc_before_save()
+	if doc.get("consent_status") not in (None, "", "Pending") and not previous:
+		frappe.throw(_("Record WhatsApp consent using the contact consent action."), frappe.PermissionError)
+	if not previous:
+		return
+	if any(previous.get(field) != doc.get(field) for field in (
+		"consent_status", "consent_reason", "consent_recorded_at"
+	)):
+		frappe.throw(_("Record WhatsApp consent using the contact consent action."), frappe.PermissionError)
+	if previous.get("whatsapp_account") != doc.get("whatsapp_account"):
+		frappe.throw(_("A WhatsApp conversation cannot be moved to another account."), frappe.PermissionError)
+	if previous.get("phone_number") != doc.get("phone_number") and (
+		previous.get("consent_status") not in (None, "", "Pending")
+		or frappe.db.exists("WA Message", {"to": doc.name})
+	):
+		frappe.throw(_("Create a separate contact for the new phone number."))
+
+
+def get_tenant_message_query(user: str | None = None) -> str:
+	"""Scope message reads by the recipient profile, including legacy messages."""
+	scope = _account_query_for("WA Profile", user=user)
+	if scope in ("", "1=0"):
+		return scope
+	return (
+		"exists (select 1 from `tabWA Profile` where `tabWA Profile`.name = `tabWA Message`.`to` "
+		f"and {scope} and (coalesce(`tabWA Message`.whatsapp_account, '') = '' "
+		"or `tabWA Message`.whatsapp_account = `tabWA Profile`.whatsapp_account))"
+	)
+
+
+def has_message_permission(doc: Any, ptype: str = "read", user: str | None = None) -> bool:
+	"""Check the same profile/account boundary used by the message list."""
+	user = user or frappe.session.user
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return True
+	account = frappe.db.get_value("WA Profile", doc.get("to"), "whatsapp_account") if doc.get("to") else None
+	return bool(
+		account
+		and (not doc.get("whatsapp_account") or doc.get("whatsapp_account") == account)
+		and account in get_user_wa_accounts(user)
+	)
+
+
+def publish_account_event(
+	account: str | None, event: str, payload: dict, *, after_commit: bool = True
+) -> None:
+	"""Send WhatsApp events only to users who may read the account's profiles."""
+	if not account:
+		return
+	# Resolve recipients after commit so a permission change in this transaction takes effect first.
+	def publish() -> None:
+		try:
+			users = set(frappe.get_all(
+				"User Permission", filters={"allow": "WA Account", "for_value": account}, pluck="user"
+			))
+			users.update(frappe.get_all(
+				"Has Role", filters={"parenttype": "User", "role": "System Manager"}, pluck="parent"
+			))
+			users.add("Administrator")
+			for user in frappe.get_all("User", filters={
+				"name": ["in", sorted(users - {"Guest"})], "enabled": 1, "user_type": "System User"
+			}, pluck="name"):
+				if account in get_user_wa_accounts(user) and frappe.has_permission("WA Profile", "read", user=user):
+					frappe.publish_realtime(event, payload, user=user)
+		except Exception:
+			frappe.log_error(title="Nudg WhatsApp realtime", message=frappe.get_traceback())
+
+	if after_commit:
+		frappe.db.after_commit.add(publish)
+	else:
+		publish()
+
+
 def get_tenant_campaign_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
 	if user in ("Guest", None):
@@ -483,15 +538,8 @@ def get_tenant_template_query(user: str | None = None) -> str:
 	return _account_query_for("WA Template", "whatsapp_account", user)
 
 
-def _optional_account_query(doctype: str, user: str | None = None) -> str:
-	"""Account filter that still shows rows with no account, such as a shared recipient list."""
-	base = _account_query_for(doctype, "whatsapp_account", user)
-	if not base or base == "1=0":
-		return base
-	return (
-		f"({base} OR `tab{doctype}`.whatsapp_account IS NULL "
-		f"OR `tab{doctype}`.whatsapp_account = '')"
-	)
+def get_tenant_flow_query(user: str | None = None) -> str:
+	return _account_query_for("WA Flow", user=user)
 
 
 def get_tenant_bulk_query(user: str | None = None) -> str:
@@ -503,7 +551,7 @@ def get_tenant_whatsapp_campaign_query(user: str | None = None) -> str:
 
 
 def get_tenant_recipient_list_query(user: str | None = None) -> str:
-	return _optional_account_query("WA Recipient List", user)
+	return _account_query_for("WA Recipient List", user=user)
 
 
 def get_tenant_chatbot_query(user: str | None = None) -> str:
@@ -514,8 +562,8 @@ def get_tenant_keyword_query(user: str | None = None) -> str:
 	return _account_query_for("WA Keyword Reply", "whatsapp_account", user)
 
 
-def get_tenant_ai_context_query(user: str | None = None) -> str:
-	return _account_query_for("WA AI Context", "whatsapp_account", user)
+def prevent_restricted_document_sharing(doc: Any, method: str, share: Any) -> None:
+	frappe.throw(frappe._("Access to this document is managed through roles."), frappe.PermissionError)
 
 
 def get_tenant_session_query(user: str | None = None) -> str:
@@ -523,7 +571,7 @@ def get_tenant_session_query(user: str | None = None) -> str:
 
 
 def get_tenant_transfer_query(user: str | None = None) -> str:
-	return _optional_account_query("WA Agent Transfer", user)
+	return _account_query_for("WA Agent Transfer", user=user)
 
 
 # -----------------------------------------------------------------------------
@@ -541,6 +589,245 @@ def has_tenant_permission(doc: Any, ptype: str = "read", user: str | None = None
 
 	doc_acc = getattr(doc, "whatsapp_account", None) or getattr(doc, "wa_account", None) or getattr(doc, "channel", None)
 	if not doc_acc:
-		return True
+		return doc.doctype in {"UTM Campaign", "WA Quick Reply"}
 
 	return doc_acc in get_user_wa_accounts(user)
+
+
+def get_user_nudg_inboxes(user: str | None = None) -> list[str]:
+	if not frappe.db or not frappe.db.exists("DocType", "Nudg Inbox"):
+		return []
+
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user in ("Guest", None):
+		return []
+
+	roles = _get_roles(user)
+	if user == "Administrator" or "System Manager" in roles:
+		return frappe.get_all("Nudg Inbox", pluck="name", order_by="inbox_name asc")
+
+	cache_key = f"nudg:inboxes:{user}"
+	cached = cache_get(cache_key)
+	if isinstance(cached, list):
+		return list(cached)
+
+	owned = set(frappe.get_all("Nudg Inbox", filters={"owner": user}, pluck="name") or [])
+	member_of = set(
+		frappe.get_all(
+			"Nudg Inbox Member",
+			filters={"user": user, "parenttype": "Nudg Inbox"},
+			pluck="parent",
+		)
+		or []
+	)
+	inboxes = sorted(owned | member_of)
+	cache_set(cache_key, inboxes, 120)
+	return inboxes
+
+
+def on_nudg_inbox_change(doc=None, method=None) -> None:
+	cache_delete_prefix("nudg:inboxes")
+	cache_delete_prefix("nudg:widget:token")
+
+
+def get_tenant_inbox_query(user: str | None = None) -> str:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return ""
+	inboxes = get_user_nudg_inboxes(user)
+	if not inboxes:
+		return "1=0"
+	escaped = ", ".join(frappe.db.escape(name) for name in inboxes)
+	return f"`tabNudg Inbox`.name IN ({escaped})"
+
+
+def get_tenant_nudg_conversation_query(user: str | None = None) -> str:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return ""
+	inboxes = get_user_nudg_inboxes(user)
+	if not inboxes:
+		return "1=0"
+	escaped = ", ".join(frappe.db.escape(name) for name in inboxes)
+	return f"`tabNudg Conversation`.inbox IN ({escaped})"
+
+
+def get_tenant_nudg_message_query(user: str | None = None) -> str:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return ""
+	inboxes = get_user_nudg_inboxes(user)
+	if not inboxes:
+		return "1=0"
+	escaped = ", ".join(frappe.db.escape(name) for name in inboxes)
+	return f"`tabNudg Message`.inbox IN ({escaped})"
+
+
+def has_nudg_inbox_permission(doc: Any, ptype: str = "read", user: str | None = None) -> bool:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return True
+	inboxes = get_user_nudg_inboxes(user)
+	if getattr(doc, "doctype", None) == "Nudg Inbox":
+		if doc.is_new():
+			return "WhatsApp Manager" in _get_roles(user)
+		return doc.name in inboxes
+	inbox = getattr(doc, "inbox", None)
+	return bool(inbox and inbox in inboxes)
+
+
+# -----------------------------------------------------------------------------
+# Nudg Company (Root Tenant Source of Truth)
+# -----------------------------------------------------------------------------
+
+
+def clear_company_caches(user: str | None = None) -> None:
+	"""Drop company, account, and inbox caches."""
+	if user:
+		try:
+			frappe.cache().delete_value(f"nudg:companies:{user}")
+		except Exception:
+			pass
+		clear_account_caches(user)
+		cache_delete_prefix(f"nudg:inboxes:{user}")
+		return
+	cache_delete_prefix("nudg:companies")
+	clear_account_caches()
+	cache_delete_prefix("nudg:inboxes")
+
+
+def on_nudg_company_change(doc=None, method=None) -> None:
+	clear_company_caches()
+
+
+def get_user_companies(user: str | None = None) -> list[str]:
+	"""Return Nudg Company names the user is permitted to access."""
+	if not frappe.db or not frappe.db.exists("DocType", "Nudg Company"):
+		return []
+
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user in ("Guest", None):
+		return []
+
+	cache_key = f"nudg:companies:{user}"
+	cached = cache_get(cache_key)
+	if isinstance(cached, list):
+		return list(cached)
+
+	roles = _get_roles(user)
+	if user == "Administrator" or "System Manager" in roles:
+		companies = frappe.get_all("Nudg Company", pluck="name") or []
+		cache_set(cache_key, companies, 120)
+		return list(companies)
+
+	permitted = frappe.get_all(
+		"User Permission",
+		filters={"user": user, "allow": "Nudg Company"},
+		pluck="for_value",
+	) or []
+	owned = frappe.get_all("Nudg Company", filters={"owner_user": user}, pluck="name") or []
+	names = sorted({name for name in [*permitted, *owned] if name and frappe.db.exists("Nudg Company", name)})
+	cache_set(cache_key, names, 120)
+	return names
+
+
+def default_user_company(user: str | None = None) -> str | None:
+	companies = get_user_companies(user)
+	return companies[0] if companies else None
+
+
+def ensure_company_user_permission(company: str, user: str | None = None) -> bool:
+	"""Grant standard User Permission on Nudg Company to user."""
+	user = user or getattr(getattr(frappe, "session", None), "user", None)
+	if not user or user in ("Guest", "Administrator"):
+		return False
+	if not company or not frappe.db.exists("Nudg Company", company):
+		return False
+
+	existing = frappe.db.exists(
+		"User Permission",
+		{"user": user, "allow": "Nudg Company", "for_value": company},
+	)
+	if existing:
+		clear_company_caches(user)
+		return False
+
+	perm = frappe.get_doc(
+		{
+			"doctype": "User Permission",
+			"user": user,
+			"allow": "Nudg Company",
+			"for_value": company,
+			"apply_to_all_doctypes": 1,
+		}
+	)
+	perm.insert(ignore_permissions=True)
+	clear_company_caches(user)
+	return True
+
+
+def bind_company_on_create(doc: Any, method=None) -> None:
+	"""Attach the user's Nudg Company to new WA Accounts, Inboxes, and External Sites."""
+	if not getattr(doc, "meta", None) or not doc.meta.has_field("nudg_company"):
+		return
+	if doc.get("nudg_company"):
+		return
+	company = default_user_company(getattr(frappe.session, "user", None))
+	if company:
+		doc.nudg_company = company
+
+
+def get_tenant_company_query(user: str | None = None) -> str:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return ""
+	companies = get_user_companies(user)
+	if not companies:
+		return "1=0"
+	escaped = ", ".join(frappe.db.escape(name) for name in companies)
+	return f"`tabNudg Company`.name IN ({escaped})"
+
+
+def has_company_permission(doc: Any, ptype: str = "read", user: str | None = None) -> bool:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	if user == "Administrator" or "System Manager" in _get_roles(user):
+		return True
+	if getattr(doc, "is_new", lambda: False)():
+		return ptype in ("read", "write", "create")
+	return getattr(doc, "name", None) in get_user_companies(user)
+
+
+def get_tenant_external_site_query(user: str | None = None) -> str:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	roles = _get_roles(user)
+	if user == "Administrator" or "System Manager" in roles:
+		return ""
+	if "WhatsApp Manager" not in roles:
+		return "1=0"
+	companies = get_user_companies(user)
+	if not companies:
+		return f"`tabNudg External Site`.owner = {frappe.db.escape(user)}"
+	escaped = ", ".join(frappe.db.escape(name) for name in companies)
+	return (
+		f"(`tabNudg External Site`.nudg_company IN ({escaped}) "
+		f"OR (`tabNudg External Site`.nudg_company IS NULL AND `tabNudg External Site`.owner = {frappe.db.escape(user)}))"
+	)
+
+
+def has_external_site_permission(doc: Any, ptype: str = "read", user: str | None = None) -> bool:
+	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
+	roles = _get_roles(user)
+	if user == "Administrator" or "System Manager" in roles:
+		return True
+	if "WhatsApp Manager" not in roles:
+		return False
+	if getattr(doc, "is_new", lambda: False)():
+		return True
+	company = getattr(doc, "nudg_company", None)
+	if not (company in get_user_companies(user) if company else getattr(doc, "owner", None) == user):
+		return False
+	allowed = {
+		"WA Account": set(get_user_wa_accounts(user)),
+		"Nudg Inbox": set(get_user_nudg_inboxes(user)),
+	}
+	return all(row.channel_name in allowed.get(row.channel_doctype, ()) for row in doc.get("channels") or [])

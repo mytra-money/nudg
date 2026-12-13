@@ -18,6 +18,7 @@ from frappe.utils import get_datetime, now_datetime
 
 from nudg.integrations.whatsapp import adapter
 from nudg.paging import page_limit, page_start
+from nudg.security import publish_account_event
 from nudg.services import assignments, chatbot
 from nudg.utils.conversation_status import conversation_status
 from nudg.utils.errors import format_error_message
@@ -114,12 +115,14 @@ TEMPLATE_PAGE = 50
 def has_app_permission() -> bool:
 	if frappe.session.user == "Guest":
 		return False
-	if not frappe.db.exists("DocType", "WA Message"):
-		return True
-	try:
-		return bool(frappe.has_permission("WA Message", "read"))
-	except Exception:
-		return True
+	for dt in ("Nudg Inbox", "Nudg Conversation", "WA Message"):
+		if frappe.db.exists("DocType", dt):
+			try:
+				if frappe.has_permission(dt, "read"):
+					return True
+			except Exception:
+				pass
+	return True
 
 
 @frappe.whitelist()
@@ -192,6 +195,19 @@ def _conversation_item(profile, preview, last_incoming, assignment, unread_count
 
 
 @frappe.whitelist()
+def get_inbox_context() -> dict:
+	"""Load account choices without fetching conversations for another account."""
+	data = _empty_inbox()
+	if _ready():
+		data["connected"] = True
+		default = _default_account()
+		data["accounts"] = _accounts(default)
+		data["default_account"] = default if any(row.get("name") == default for row in data["accounts"]) else None
+		data["can_read_logs"] = bool(frappe.has_permission("WA Log", "read"))
+	return data
+
+
+@frappe.whitelist()
 def get_inbox(
 	account: str | None = None,
 	tag: str | None = None,
@@ -211,7 +227,12 @@ def get_inbox(
 	filtering = bool(filter_tag) or queue_filter not in ("", "all")
 	# Filtered views scan a bounded window, then page the matches. The default
 	# inbox reads one page of the most recently updated conversations.
-	profile_filters = {"whatsapp_account": account} if account else {}
+	allowed = _readable_accounts()
+	profile_filters = (
+		{"whatsapp_account": account} if account else
+		{"whatsapp_account": ["in", allowed or [""]]} if allowed is not None else
+		{"whatsapp_account": ["is", "set"]}
+	)
 	if filtering:
 		profiles = frappe.get_list(
 			"WA Profile",
@@ -296,6 +317,9 @@ def get_inbox(
 		conversations.append(conv_item)
 
 	conversations.sort(key=_latest_activity, reverse=True)
+	accounts = _accounts(default_account)
+	if not any(row.get("name") == default_account for row in accounts):
+		default_account = None
 	if filtering:
 		has_more = len(conversations) > offset + page_size
 		conversations = conversations[offset : offset + page_size]
@@ -307,7 +331,7 @@ def get_inbox(
 		"site": frappe.local.site,
 		"default_account": default_account,
 		"can_read_logs": bool(frappe.has_permission("WA Log", "read")),
-		"accounts": _accounts(default_account),
+		"accounts": accounts,
 		"templates": [],
 		"conversations": conversations,
 		"queue_counts": queue_counts,
@@ -323,7 +347,7 @@ def _get_conversation_notes(profile: str) -> list[dict]:
 	return list_conversation_notes(profile)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def publish_presence(conversation_id: str, action: str) -> dict:
 	"""Broadcast live agent presence (viewing, typing) over Socket.IO via frappe.publish_realtime."""
 	if frappe.session.user == "Guest":
@@ -333,32 +357,17 @@ def publish_presence(conversation_id: str, action: str) -> dict:
 		frappe.throw(_("conversation_id and action are required."), frappe.ValidationError)
 
 	conversation_id = str(conversation_id).strip()
-	action = str(action).strip()
-
-	if not frappe.db.exists("WA Profile", conversation_id):
-		raise frappe.DoesNotExistError(_(f"Conversation {conversation_id} not found"))
-
-	if not has_app_permission():
-		raise frappe.PermissionError(_("Not permitted"))
-
-	roles = frappe.get_roles() if hasattr(frappe, "get_roles") else []
-	if not ("WhatsApp User" in roles or "System Manager" in roles or frappe.session.user == "Administrator"):
-		try:
-			if not frappe.has_permission("WA Profile", "read"):
-				raise frappe.PermissionError(_("Not permitted"))
-		except frappe.PermissionError:
-			raise
-		except Exception:
-			pass
-
-	act = action.lower()
-	is_typing = "type" in act or "typing" in act
-	is_active = "stop" not in act and "blur" not in act and "leave" not in act
-
-	if is_typing:
-		event_name = "nudg_agent_typing"
-	else:
-		event_name = "nudg_agent_viewing"
+	action = str(action).strip().lower()
+	events = {
+		"typing": ("nudg_agent_typing", True),
+		"stopped_typing": ("nudg_agent_typing", False),
+		"viewing": ("nudg_agent_viewing", True),
+		"leave": ("nudg_agent_viewing", False),
+	}
+	if action not in events:
+		frappe.throw(_("Unknown presence action."))
+	event_name, is_active = events[action]
+	account = _assert_profile_allowed(conversation_id)
 
 	user = frappe.session.user
 	user_name = user
@@ -369,6 +378,7 @@ def publish_presence(conversation_id: str, action: str) -> dict:
 
 	payload = {
 		"conversation_id": conversation_id,
+		"account": account,
 		"user": user,
 		"user_fullname": user_name,
 		"action": action,
@@ -376,11 +386,7 @@ def publish_presence(conversation_id: str, action: str) -> dict:
 		"timestamp": _safe_now().isoformat(),
 	}
 
-	frappe.publish_realtime(
-		event=event_name,
-		message=payload,
-		after_commit=False,
-	)
+	publish_account_event(account, event_name, payload, after_commit=False)
 
 	return {
 		"status": "published",
@@ -392,17 +398,25 @@ def publish_presence(conversation_id: str, action: str) -> dict:
 
 
 @frappe.whitelist()
-def get_thread(profile: str, before_creation: str | None = None, limit: int | None = None) -> dict:
+def get_thread(
+	profile: str, before_creation: str | None = None, limit: int | None = None, account: str | None = None
+) -> dict:
 	if not _ready():
 		frappe.throw(_("WhatsApp is not connected on this site."))
+	filters = {"name": profile}
+	if account:
+		_assert_account_allowed(account)
+		filters["whatsapp_account"] = account
 	visible = frappe.get_list(
 		"WA Profile",
-		filters={"name": profile},
+		filters=filters,
 		fields=_profile_fields(),
 		limit_page_length=1,
 	)
-	if not visible:
+	if not visible or not visible[0].get("whatsapp_account"):
 		frappe.throw(_("You can't open this conversation."), frappe.PermissionError)
+	profile_account = visible[0]["whatsapp_account"]
+	_assert_account_allowed(profile_account)
 
 	page_size = page_limit(limit, default=THREAD_PAGE, maximum=50)
 	cursor = (before_creation or "").strip()
@@ -423,14 +437,17 @@ def get_thread(profile: str, before_creation: str | None = None, limit: int | No
 			limit_page_length=page_size + 1,
 		)
 	has_older = len(raw) > page_size
-	raw = list(reversed(raw[:page_size]))
+	raw = [
+		row for row in reversed(raw[:page_size])
+		if row.get("to") == profile and row.get("whatsapp_account") in (None, "", profile_account)
+	]
 	raw = [_stamp(row) for row in raw]
 	rendered = _rendered_for(raw)
 	by_name = {row.name: row for row in raw}
 	for message in rendered:
-		if message.get("to") != profile or not message.get("name"):
+		if message.get("to") != profile or message.get("name") not in by_name:
 			continue
-		current = by_name.setdefault(message["name"], {})
+		current = by_name[message["name"]]
 		for key, value in message.items():
 			if key == "reaction" or value is None:
 				continue
@@ -506,6 +523,7 @@ def _enqueue_read_receipts(profile: str) -> None:
 				""",
 				{"profile": profile},
 			)
+			frappe.db.commit()
 			publish_inbox_change(profile)
 	except Exception:
 		frappe.log_error(title="Nudg read receipt", message=frappe.get_traceback())
@@ -536,12 +554,29 @@ def _send_auto_read_receipts(profile: str, account_name: str | None = None, mess
 				adapter.mark_as_read(message_id, account_name)
 			except Exception:
 				frappe.log_error(title="WhatsApp read receipt", message=frappe.get_traceback())
-		frappe.publish_realtime(
-			"whatsapp_inbox_update",
-			{"type": "read", "profile": profile},
-		)
+		publish_account_event(account_name, "whatsapp_inbox_update", {"type": "read", "profile": profile}, after_commit=False)
 	except Exception as exc:
 		frappe.log_error(title="Auto read receipt error", message=str(exc))
+
+
+@frappe.whitelist()
+def mark_conversation_read(profile: str) -> dict:
+	"""Mark an open WhatsApp conversation's incoming messages as Read."""
+	if frappe.session.user == "Guest":
+		frappe.throw(_("Log in to open Nudg."), frappe.PermissionError)
+	if not _ready():
+		return {"ok": False}
+	visible = frappe.get_list(
+		"WA Profile",
+		filters={"name": profile},
+		fields=["name", "whatsapp_account"],
+		limit_page_length=1,
+	)
+	if not visible or not visible[0].get("whatsapp_account"):
+		frappe.throw(_("You can't open this conversation."), frappe.PermissionError)
+	_assert_account_allowed(visible[0]["whatsapp_account"])
+	_enqueue_read_receipts(profile)
+	return {"ok": True}
 
 
 @frappe.whitelist()
@@ -551,7 +586,7 @@ def assign_agent(profile: str, agent: str | None = None) -> dict:
 		frappe.throw(_("Log in to open Nudg."), frappe.PermissionError)
 	if not profile:
 		frappe.throw(_("Profile is required."))
-	_assert_profile_allowed(profile)
+	account = _assert_profile_allowed(profile)
 
 	agent = (agent or "").strip()
 	res = (
@@ -575,7 +610,8 @@ def assign_agent(profile: str, agent: str | None = None) -> dict:
 			except Exception:
 				pass
 
-	frappe.publish_realtime(
+	publish_account_event(
+		account,
 		"whatsapp_inbox_update",
 		{
 			"type": "assignment",
@@ -598,7 +634,7 @@ def get_assignable_agents(account: str | None = None) -> list[dict]:
 	if account and account not in permitted and "System Manager" not in frappe.get_roles():
 		frappe.throw(_("Permission denied."), frappe.PermissionError)
 
-	names = assignments.get_assignable_account_users()
+	names = assignments.get_assignable_account_users(account=account)
 	if not assignments.can_view_team_users():
 		me = frappe.session.user
 		names = [me] if me in names else []
@@ -784,7 +820,7 @@ def _readable_accounts() -> list[str] | None:
 		return None
 	allowed = get_user_wa_accounts(user)
 	if not isinstance(allowed, list):
-		return None
+		return []
 	return [item for item in allowed if isinstance(item, str)]
 
 
@@ -798,15 +834,15 @@ def _assert_account_allowed(account: str | None) -> None:
 		frappe.throw(_("You do not have access to this WhatsApp account."), frappe.PermissionError)
 
 
-def _assert_profile_allowed(profile: str) -> None:
-	if not profile:
-		return
-	try:
-		account = frappe.db.get_value("WA Profile", profile, "whatsapp_account")
-	except Exception:
-		return
-	if isinstance(account, str):
-		_assert_account_allowed(account)
+def _assert_profile_allowed(profile: str) -> str:
+	rows = frappe.get_list(
+		"WA Profile", filters={"name": profile}, fields=["whatsapp_account"], limit_page_length=1
+	)
+	account = rows[0].get("whatsapp_account") if rows else None
+	if not account:
+		frappe.throw(_("You can't open this conversation."), frappe.PermissionError)
+	_assert_account_allowed(account)
+	return account
 
 
 def _latest_previews(profile_names: list[str]) -> tuple[dict, dict]:
@@ -848,8 +884,14 @@ def _preview_rows(profile_names: list[str]) -> list:
 		from frappe.query_builder.functions import IfNull, Max
 
 		message = frappe.qb.DocType("WA Message")
+		profile = frappe.qb.DocType("WA Profile")
+		belongs_to_profile = (message.whatsapp_account == profile.whatsapp_account) | (
+			IfNull(message.whatsapp_account, "") == ""
+		)
 		latest = (
 			frappe.qb.from_(message)
+			.join(profile).on(profile.name == message.to)
+			.where(belongs_to_profile)
 			.select(message.to.as_("profile_name"), Max(message.creation).as_("latest_creation"))
 			.where(message.to.isin(profile_names))
 			.where(IfNull(message.reaction, "") == "")
@@ -857,6 +899,8 @@ def _preview_rows(profile_names: list[str]) -> list:
 		).as_("latest")
 		query = (
 			frappe.qb.from_(message)
+			.join(profile).on(profile.name == message.to)
+			.where(belongs_to_profile)
 			.join(latest)
 			.on((latest.profile_name == message.to) & (latest.latest_creation == message.creation))
 			.select(*(getattr(message, field) for field in MESSAGE_FIELDS))
@@ -884,8 +928,14 @@ def _last_incoming_rows(profile_names: list[str]) -> list:
 		from frappe.query_builder.functions import IfNull, Max
 
 		message = frappe.qb.DocType("WA Message")
+		profile = frappe.qb.DocType("WA Profile")
+		belongs_to_profile = (message.whatsapp_account == profile.whatsapp_account) | (
+			IfNull(message.whatsapp_account, "") == ""
+		)
 		query = (
 			frappe.qb.from_(message)
+			.join(profile).on(profile.name == message.to)
+			.where(belongs_to_profile)
 			.select(message.to.as_("profile"), Max(message.creation).as_("creation"))
 			.where(message.to.isin(profile_names))
 			.where(message.direction == "Incoming")
@@ -938,9 +988,11 @@ def _ready() -> bool:
 
 
 def _default_account() -> str | None:
-	if not frappe.db.exists("DocType", "WA Settings"):
-		return None
-	return frappe.db.get_single_value("WA Settings", "default_account")
+	if frappe.db.exists("DocType", "WA Settings") and frappe.get_meta("WA Settings").has_field("default_account"):
+		return frappe.db.get_single_value("WA Settings", "default_account")
+	if frappe.db.exists("DocType", "WA Account") and frappe.db.has_column("WA Account", "is_default"):
+		return frappe.db.get_value("WA Account", {"is_default": 1}, "name")
+	return None
 
 
 def _accounts(default_account: str | None) -> list:
@@ -961,6 +1013,7 @@ def _accounts(default_account: str | None) -> list:
 		for field in (
 			"is_default",
 			"embedded_signup",
+			"disabled",
 			"coexistence",
 			"platform_type",
 			"messaging_account_id",
@@ -984,6 +1037,8 @@ def _accounts(default_account: str | None) -> list:
 		for row in rows:
 			row["assigned"] = row.name in assigned
 			row["auto_read_receipts"] = bool(row.auto_read_receipts)
+			if row.get("disabled"):
+				row["status"] = "Inactive"
 			if "coexistence" in row:
 				row["coexistence"] = bool(row.get("coexistence"))
 			if "payment_ok" in row:
@@ -1269,7 +1324,13 @@ def publish_inbox_change(
 			message = _visible_message(message_name)
 		elif message is not None:
 			message = _stamp(message)
-		frappe.publish_realtime(
+		account = card["profile"].get("whatsapp_account")
+		if message and (
+			message.get("to") != profile or message.get("whatsapp_account") not in (None, "", account)
+		):
+			message = None
+		publish_account_event(
+			account,
 			"nudg_inbox",
 			{
 				"profile": profile,
@@ -1331,14 +1392,14 @@ def _visible_message(name: str | None):
 
 def _reaction_parent(row):
 	parent = _load_message(row.get("reply_to_message"))
-	if parent and not parent.get("reaction"):
+	if parent and parent.get("to") == row.get("to") and not parent.get("reaction"):
 		return parent
 	context = row.get("context_message_id")
 	if not context:
 		return None
-	found = frappe.db.get_value("WA Message", {"message_id": context}, "name")
+	found = frappe.db.get_value("WA Message", {"message_id": context, "to": row.get("to")}, "name")
 	parent = _load_message(found)
-	if parent and not parent.get("reaction"):
+	if parent and parent.get("to") == row.get("to") and not parent.get("reaction"):
 		return parent
 	return None
 
@@ -1349,15 +1410,15 @@ def _decorate_message(row):
 	if row.get("reply_to_message") and row.get("reply_to_message") != row.get("name"):
 		quoted = _load_message(row.get("reply_to_message"))
 	elif row.get("context_message_id"):
-		found = frappe.db.get_value("WA Message", {"message_id": row.get("context_message_id")}, "name")
+		found = frappe.db.get_value("WA Message", {"message_id": row.get("context_message_id"), "to": row.get("to")}, "name")
 		quoted = _load_message(found)
-	if quoted and quoted.get("name") != row.get("name"):
+	if quoted and quoted.get("to") == row.get("to") and quoted.get("name") != row.get("name"):
 		extras.append(quoted)
 	message_id = row.get("message_id")
 	if message_id:
 		reactions = frappe.get_all(
 			"WA Message",
-			filters={"context_message_id": message_id},
+			filters={"context_message_id": message_id, "to": row.get("to")},
 			fields=MESSAGE_FIELDS,
 			limit_page_length=30,
 		)
@@ -1371,3 +1432,56 @@ def _decorate_message(row):
 		if item.get("name") == row.get("name"):
 			return item
 	return row
+
+
+@frappe.whitelist()
+def get_company_setup_options() -> dict:
+	"""Return Country and Currency options for the Nudg company setup wizard."""
+	if frappe.session.user == "Guest":
+		frappe.throw(_("Log in to access workspace setup."), frappe.PermissionError)
+	countries = frappe.get_all("Country", fields=["name"], order_by="name asc", limit_page_length=300)
+	currencies = frappe.get_all("Currency", filters={"enabled": 1}, fields=["name"], order_by="name asc", limit_page_length=200)
+	return {
+		"countries": [row.name for row in countries],
+		"currencies": [row.name for row in currencies],
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+def create_company(
+	company_name: str,
+	country: str | None = None,
+	currency: str | None = None,
+	timezone: str | None = None,
+	industry: str | None = None,
+) -> dict:
+	"""Create a Nudg Company for the logged-in user and grant User Permission."""
+	user = frappe.session.user
+	if not user or user == "Guest":
+		frappe.throw(_("Log in to create a company."), frappe.PermissionError)
+
+	frappe.only_for(("WhatsApp Manager", "System Manager"))
+
+	company_name = (company_name or "").strip()
+	if not company_name:
+		frappe.throw(_("Company Name is required."))
+	if frappe.db.exists("Nudg Company", company_name):
+		frappe.throw(_("A company named {0} already exists.").format(company_name))
+
+	doc = frappe.get_doc(
+		{
+			"doctype": "Nudg Company",
+			"company_name": company_name,
+			"country": (country or "").strip() or None,
+			"currency": (currency or "").strip() or None,
+			"industry": (industry or "").strip() or None,
+			"owner_user": user,
+			"status": "Active",
+		}
+	)
+	doc.insert(ignore_permissions=True)
+
+	from nudg.security import ensure_company_user_permission
+
+	ensure_company_user_permission(doc.name, user)
+	return {"ok": True, "company": doc.name}

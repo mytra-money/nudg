@@ -7,11 +7,27 @@ interface ImportMetaEnv {
 interface Window {
   csrf_token?: string
   user?: string
+  selected_channels?: Array<"whatsapp" | "web_widget"> | null
+  workspace_channels?: import("@/stores/channels").WorkspaceChannel[]
+  user_fullname?: string
+  user_image?: string
   sitename?: string
   site_name?: string
   socketio_port?: number
   is_manager?: boolean
   is_system_manager?: boolean
+  is_guest?: boolean
+  companies?: string[]
+  needs_company_setup?: boolean
+  channels_count?: number
+  capabilities?: {
+    whatsapp?: boolean
+    web_widget?: boolean
+    external_site?: boolean
+    templates?: boolean
+    catalogs?: boolean
+    campaigns?: boolean
+  }
   roles?: string[]
   directory?: {
     profile?: { read?: boolean; write?: boolean; create?: boolean; delete?: boolean }

@@ -1,59 +1,61 @@
 import { call } from 'frappe-ui'
 
+export type CatalogItemFields = {
+  item_name?: string
+  sku?: string
+  meta_retailer_id?: string
+  description?: string
+  price?: string | number
+  currency?: string
+  availability?: string
+  condition?: string
+  brand?: string
+  product_url?: string
+  image?: string
+  image_url?: string
+  status?: string
+}
+
 export async function listCatalogs(account?: string) {
   return call<any[]>('nudg.desk_api.list_catalogs', { account })
 }
 
-export async function listCatalogItems(catalog?: string) {
-  return call<any[]>('nudg.desk_api.list_catalog_items', { catalog, status: 'Active' })
+/** Pass status '' to list active and inactive products. */
+export async function listCatalogItems(catalog?: string, status = 'Active', account?: string) {
+  return call<any[]>('nudg.desk_api.list_catalog_items', { catalog, status, account })
 }
 
+/** Push local changes to Meta, then pull Meta's products back. */
 export async function syncCatalog(catalog: string) {
   return call<any>('nudg.desk_api.sync_catalog', { catalog })
 }
 
-export async function createCatalog(payload: {
-  catalog_name: string
-  whatsapp_account?: string
+/** Import catalogs connected on Meta for the account, or every account this manager can use. */
+export async function pullCatalogsFromMeta(account?: string) {
+  return call<any>('nudg.desk_api.pull_catalogs_from_meta', { account })
+}
+
+type CatalogFields = {
   description?: string
   status?: string
-}) {
+  meta_catalog_id?: string
+  is_catalog_visible?: 0 | 1
+  is_cart_enabled?: 0 | 1
+}
+
+export async function createCatalog(payload: CatalogFields & { catalog_name: string; whatsapp_account: string }) {
   return call<any>('nudg.desk_api.create_catalog', payload)
 }
 
-export async function updateCatalog(payload: {
-  name: string
-  catalog_name?: string
-  whatsapp_account?: string
-  description?: string
-  status?: string
-}) {
+export async function updateCatalog(payload: CatalogFields & { name: string; catalog_name?: string }) {
   return call<any>('nudg.desk_api.update_catalog', payload)
 }
 
-export async function createCatalogItem(payload: {
-  catalog: string
-  item_name: string
-  sku?: string
-  description?: string
-  price?: string | number
-  currency?: string
-  status?: string
-  image?: string
-}) {
+export async function createCatalogItem(payload: CatalogItemFields & { catalog: string; item_name: string }) {
   return call<any>('nudg.desk_api.create_catalog_item', payload)
 }
 
-export async function updateCatalogItem(payload: {
-  name: string
-  item_name: string
-  sku?: string
-  description?: string
-  price?: string | number
-  currency?: string
-  status?: string
-  image?: string
-}) {
+export async function updateCatalogItem(payload: CatalogItemFields & { name: string }) {
   return call<any>('nudg.desk_api.update_catalog_item', payload)
 }
 
@@ -82,10 +84,10 @@ export async function useQuickReply(name: string) {
   return call<{ body: string; title: string; name: string }>('nudg.desk_api.use_quick_reply', { name })
 }
 
-export async function listAssignableUsers(txt = '') {
+export async function listAssignableUsers(txt = '', account?: string) {
   return call<Array<{ value: string; label: string; description?: string }>>(
     'nudg.desk_api.list_assignable_users',
-    { txt },
+    { txt, account },
   )
 }
 

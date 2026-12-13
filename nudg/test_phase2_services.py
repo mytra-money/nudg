@@ -30,8 +30,11 @@ class TestPhase2Helpers(unittest.TestCase):
 
 		root = Path(nudg.__file__).resolve().parent
 		source = (root / "integrations/whatsapp/catalog_adapter.py").read_text()
-		self.assertIn("Meta Commerce Catalog sync is not enabled", source)
+		# Graph calls go through the official app's client, reached via the adapter.
 		self.assertNotIn("graph.facebook.com", source)
+		self.assertNotIn("import whatsapp", source)
+		self.assertNotIn("from whatsapp", source)
+		self.assertIn("adapter.graph_client", source)
 
 
 if __name__ == "__main__":

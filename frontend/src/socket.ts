@@ -50,3 +50,8 @@ export function onDeskEvent(event: string, handler: (data: unknown) => void): bo
   current.on(event, handler)
   return true
 }
+
+export function offDeskEvent(event: string, handler: (data: unknown) => void): void {
+  window.frappe?.realtime?.off?.(event, handler)
+  getSocket()?.off(event, handler)
+}

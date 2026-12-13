@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { Avatar, Button, Combobox, Dialog, toast } from 'frappe-ui'
 import { isManager } from '@/stores/desk'
 import { whatsappScreen } from '@/utils/format'
@@ -11,8 +11,8 @@ import {
   removeProfileFromRecipientList,
   type DirectoryRecipientList,
 } from '@/services/directoryApi'
-import { userLabel } from '@/utils/frappeSession'
-import { errorText } from '@/utils/format'
+import { userImage, userLabel } from '@/utils/frappeSession'
+import { errorText } from '@/utils/errors'
 import { router } from '@/router'
 import type { AssignmentInfo, RecipientListRef, Thread } from '@/types'
 
@@ -50,9 +50,11 @@ const usersLoading = ref(false)
 let userSearchTimer = 0
 
 async function loadUsers(txt = '') {
+  const profile = props.thread.profile
   usersLoading.value = true
   try {
-    const rows = await listAssignableUsers(txt)
+    const rows = await listAssignableUsers(txt, profile.whatsapp_account)
+    if (props.thread.profile.name !== profile.name) return
     userOptions.value = Array.isArray(rows) ? rows : []
   } catch {
     userOptions.value = []
@@ -61,8 +63,10 @@ async function loadUsers(txt = '') {
   }
 }
 
-onMounted(() => {
-  void loadUsers('')
+watch(() => props.thread.profile.name, () => {
+  userOptions.value = []
+  assignDialogOpen.value = false
+  window.clearTimeout(userSearchTimer)
 })
 
 watch(assignDialogOpen, (open) => {
@@ -238,7 +242,7 @@ defineExpose({ openAssign })
         />
         <span
           class="absolute bottom-0 right-0 size-3 rounded-full border-2 border-white"
-          :class="thread.profile.status === 'Active' ? 'bg-green-500' : 'bg-ink-gray-4'"
+          :class="thread.profile.status === 'Active' ? 'bg-surface-green-6' : 'bg-ink-gray-4'"
           :title="thread.profile.status"
         />
       </div>
@@ -267,7 +271,7 @@ defineExpose({ openAssign })
           :key="person"
           class="flex items-center gap-2 rounded-lg bg-surface-gray-2 px-2 py-1.5"
         >
-          <Avatar :label="personLabel(person)" size="sm" />
+          <Avatar :label="personLabel(person)" :image="userImage(person) || undefined" size="sm" />
           <div class="min-w-0 flex-1">
             <p class="break-all text-xs font-medium leading-snug text-ink-gray-9">{{ personLabel(person) }}</p>
             <p class="text-[11px] text-ink-gray-5">{{ assignment?.assignment_status || 'Assigned' }}</p>

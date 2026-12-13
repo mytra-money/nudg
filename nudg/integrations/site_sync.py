@@ -10,13 +10,91 @@ marked Synced.
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 import frappe
+from frappe.utils import add_to_date, now_datetime
 
 from nudg.integrations.erpnext.client import ERPNextClientError
+from nudg.integrations.repository.message_repo import DELIVERY_STATUSES, advances_delivery_status
 
 ATTEMPTS = 3
 _DOWN_TTL = 60
 _SYNC_FIELD = "client_sync"
+_DELIVERY_UPDATE = "Nudg Delivery Update"
+_MESSAGE_SYNC_FIELDS = [
+	"name", "message_id", "message", "direction", "status", "to", "timestamp", "context_message_id", "reaction",
+	"attach", "media_id", "mime_type", "reference_doctype", "reference_docname",
+]
+
+
+def queue_delivery_update(account: str, status: dict) -> None:
+	"""Persist an authenticated receipt without creating a placeholder message."""
+	message_id = status.get("id")
+	state = status.get("status")
+	if not isinstance(message_id, str) or not message_id or not isinstance(state, str) or state not in DELIVERY_STATUSES:
+		return
+	payload = {"id": message_id, "status": state}
+	if isinstance(status.get("timestamp"), (str, int)):
+		payload["timestamp"] = status["timestamp"]
+	if isinstance(status.get("conversation"), dict):
+		payload["conversation"] = status["conversation"]
+	if isinstance(status.get("errors"), list):
+		payload["errors"] = status["errors"]
+	encoded = json.dumps(payload, sort_keys=True)
+	key = hashlib.sha256(f"{account}\n{encoded}".encode()).hexdigest()
+	frappe.get_doc(
+		doctype=_DELIVERY_UPDATE,
+		whatsapp_account=account,
+		payload=encoded,
+		next_attempt=now_datetime(),
+	).insert(ignore_permissions=True, ignore_if_duplicate=True, set_name=key)
+
+
+def retry_delivery_updates() -> None:
+	"""Retry due receipts after the destination or the original message becomes available."""
+	from nudg.integrations.site_store import RemoteStore, _client_delivery
+	from nudg.integrations.whatsapp.adapter import apply_local_delivery_status
+
+	rows = frappe.get_all(
+		_DELIVERY_UPDATE, filters={"next_attempt": ["<=", now_datetime()]},
+		fields=["name", "whatsapp_account", "payload", "attempts"],
+		order_by="next_attempt asc, name asc", limit_page_length=100,
+	)
+	stores = {}
+	for row in rows:
+		account = row.whatsapp_account
+		applied = False
+		try:
+			status = frappe.parse_json(row.payload)
+			if _client_delivery(account):
+				if not recently_unreachable(account):
+					if account not in stores:
+						stores[account] = RemoteStore.for_delivery(account)
+					applied = stores[account].apply_delivery_status(status)
+				if not applied:
+					apply_local_delivery_status(account, status)
+			else:
+				applied = apply_local_delivery_status(account, status)
+		except Exception:  # noqa: BLE001 - One failed receipt must not stop the batch.
+			frappe.log_error(title="WhatsApp delivery receipt retry failed")
+		if applied:
+			frappe.db.delete(_DELIVERY_UPDATE, {"name": row.name})
+			continue
+		attempts = (row.attempts or 0) + 1
+		frappe.db.set_value(
+			_DELIVERY_UPDATE,
+			row.name,
+			{"attempts": attempts, "next_attempt": add_to_date(now_datetime(), minutes=2 ** min(attempts, 6))},
+			update_modified=False,
+		)
+
+
+def clear_delivery_updates(account, method=None) -> None:
+	"""Discard undeliverable receipts when their account is deliberately deleted."""
+	if frappe.db.exists("DocType", _DELIVERY_UPDATE):
+		frappe.db.delete(_DELIVERY_UPDATE, {"whatsapp_account": account.name})
 
 
 def call_with_retry(fn, attempts: int = ATTEMPTS):
@@ -49,6 +127,12 @@ def is_site_down(exc: ERPNextClientError | None, *, down_on_not_found: bool = Fa
 def mark_site_unreachable(account: str, message: str) -> None:
 	if not account:
 		return
+	from nudg.services.channel_addons import resolve_site
+
+	site, _ = resolve_site("WA Account", account)
+	if site:
+		_remember_site_outage(account)
+		return
 	try:
 		status = frappe.db.get_value("WA Account", account, "erp_status")
 	except Exception:
@@ -68,14 +152,17 @@ def mark_site_unreachable(account: str, message: str) -> None:
 	except Exception:
 		frappe.log_error(title="Nudg site status")
 		return
-	try:
-		frappe.cache().set_value(_down_key(account), "1", expires_in_sec=_DOWN_TTL)
-	except Exception:
-		pass
+	_remember_site_outage(account)
 
 
 def mark_site_reachable(account: str) -> None:
 	if not account:
+		return
+	from nudg.services.channel_addons import resolve_site
+
+	site, _ = resolve_site("WA Account", account)
+	if site:
+		_clear_down(account)
 		return
 	try:
 		status = frappe.db.get_value("WA Account", account, "erp_status")
@@ -106,20 +193,10 @@ def recently_unreachable(account: str) -> bool:
 
 def site_responds(account: str) -> bool:
 	"""True when the client site accepts the stored API key. Updates site status."""
-	from nudg.integrations.erpnext.service import _client_for_site, _load_site
+	from nudg.integrations.site_store import RemoteStore
 
 	try:
-		site = _load_site(account)
-	except Exception:
-		return False
-	if site is None or site.status == "Disabled" or not (site.site_url or "").strip():
-		return False
-	client = _client_for_site(site)
-	if client is None:
-		mark_site_unreachable(account, "Could not sign in to the ERPNext site.")
-		return False
-	try:
-		client.get_logged_user()
+		RemoteStore.for_delivery(account).client.get_logged_user()
 	except ERPNextClientError as exc:
 		mark_site_unreachable(account, str(exc))
 		return False
@@ -146,6 +223,8 @@ def flag_message_for_client(doc, method=None) -> None:
 			return
 		account = (doc.get("whatsapp_account") or "").strip()
 		if not account or not (doc.get("message_id") or "").strip():
+			return
+		if not frappe.db.has_column("WA Account", "erp_status"):
 			return
 		if frappe.db.get_value("WA Account", account, "erp_status") != "Error":
 			return
@@ -178,16 +257,19 @@ def remember_message(
 		return None
 	sync = "Pending" if pending else "Error"
 	try:
-		name = frappe.db.get_value("WA Message", {"message_id": message_id}, "name")
+		existing = frappe.db.get_value(
+			"WA Message", {"message_id": message_id, "whatsapp_account": account}, ["name", "status"],
+			as_dict=True, for_update=True,
+		)
 	except Exception:
 		return None
-	if name:
+	if existing:
 		if has_sync_field():
 			values = {_SYNC_FIELD: sync, "client_sync_error": (error or "")[:1000]}
-			if status:
+			if status and advances_delivery_status(existing.status, status):
 				values["status"] = status
-			frappe.db.set_value("WA Message", name, values, update_modified=False)
-		return str(name)
+			frappe.db.set_value("WA Message", existing.name, values, update_modified=False)
+		return str(existing.name)
 	if not phone:
 		return None
 	try:
@@ -227,6 +309,39 @@ def remember_message(
 		return None
 
 
+def sync_outgoing_reply(name: str, account: str) -> None:
+	"""Copy a reply accepted by Meta, or leave its Frappe WA Message available for retry."""
+	from nudg.integrations.site_store import RemoteStore, stores_remotely
+
+	row = frappe.db.get_value(
+		"WA Message", {"name": name, "whatsapp_account": account, "direction": "Outgoing"},
+		_MESSAGE_SYNC_FIELDS, as_dict=True,
+	)
+	if not row or not row.get("message_id") or row.get("status") == "Failed":
+		return
+	_set_sync(name, "Pending", "")
+	if not stores_remotely(account):
+		return
+	try:
+		store = RemoteStore.for_account(account)
+		if _push_client_message(store, row):
+			_set_sync(name, "Synced", "")
+		elif store.last_push_error:
+			_set_sync(name, "Pending", str(store.last_push_error))
+	except Exception:
+		frappe.log_error(title="Connected WhatsApp reply sync")
+
+
+def _push_client_message(store, row: dict) -> bool:
+	phone, profile_name = _profile_phone(row.get("to"))
+	return store.push_message({
+		**row,
+		"phone": phone,
+		"profile_name": profile_name or phone,
+		"timestamp": str(row.get("timestamp") or ""),
+	})
+
+
 def flush_account(account: str) -> None:
 	"""Push WA Message rows whose Client Sync is Pending. Stops when the site stops answering."""
 	if not account or getattr(frappe.flags, "nudg_flushing_client", None):
@@ -237,17 +352,7 @@ def flush_account(account: str) -> None:
 		rows = frappe.get_all(
 			"WA Message",
 			filters={"whatsapp_account": account, _SYNC_FIELD: "Pending"},
-			fields=[
-				"name",
-				"message_id",
-				"message",
-				"direction",
-				"status",
-				"to",
-				"timestamp",
-				"context_message_id",
-				"reaction",
-			],
+			fields=_MESSAGE_SYNC_FIELDS,
 			order_by="creation asc",
 			limit_page_length=100,
 		)
@@ -262,24 +367,9 @@ def flush_account(account: str) -> None:
 
 		store = RemoteStore.for_delivery(account)
 		for row in rows:
-			phone, profile_name = _profile_phone(row.get("to"))
 			ok = False
 			try:
-				ok = bool(
-					store.push_message(
-						{
-							"phone": phone,
-							"profile_name": profile_name or phone,
-							"direction": row.get("direction") or "Incoming",
-							"message": row.get("message") or "",
-							"message_id": row.get("message_id") or "",
-							"status": row.get("status") or "Sent",
-							"timestamp": str(row.get("timestamp") or ""),
-							"context_message_id": row.get("context_message_id"),
-							"reaction": row.get("reaction"),
-						}
-					)
-				)
+				ok = _push_client_message(store, row)
 			except Exception:
 				frappe.log_error(title="Nudg client sync")
 			if ok:
@@ -299,18 +389,18 @@ def sync_client_sites() -> None:
 	try:
 		if not frappe.db.exists("DocType", "WA Account"):
 			return
-		if not frappe.db.has_column("WA Account", "erp_status"):
-			return
-		rows = frappe.get_all(
-			"WA Account",
-			filters={"erp_site_url": ["is", "set"], "erp_status": ["in", ["Connected", "Error"]]},
-			pluck="name",
-			limit_page_length=100,
-		)
+		rows = _linked_client_accounts()
+		if frappe.db.has_column("WA Account", "erp_status"):
+			rows.extend(frappe.get_all(
+				"WA Account",
+				filters={"erp_site_url": ["is", "set"], "erp_status": ["in", ["Connected", "Error"]]},
+				pluck="name",
+				limit_page_length=100,
+			))
 	except Exception:
 		frappe.log_error(title="Nudg site check")
 		return
-	for account in rows or []:
+	for account in dict.fromkeys(rows):
 		if not isinstance(account, str) or not account:
 			continue
 		try:
@@ -319,6 +409,26 @@ def sync_client_sites() -> None:
 			flush_account(account)
 		except Exception:
 			frappe.log_error(title=f"Nudg site sync {account}")
+
+
+def _linked_client_accounts() -> list[str]:
+	if not frappe.db.has_column("Nudg External Site", "whatsapp_storage"):
+		return []
+	sites = frappe.get_all(
+		"Nudg External Site",
+		filters={"status": ["in", ["Connected", "Error"]], "whatsapp_storage": "Supported"},
+		pluck="name",
+	)
+	if not sites:
+		return []
+	return frappe.get_all(
+		"Nudg External Site Channel",
+		filters={
+			"parenttype": "Nudg External Site", "parentfield": "channels",
+			"parent": ["in", sites], "channel_doctype": "WA Account",
+		},
+		pluck="channel_name",
+	)
 
 
 def _set_sync(name: str | None, sync: str, error: str) -> None:
@@ -346,6 +456,13 @@ def _profile_phone(profile: str | None) -> tuple[str, str]:
 
 def _down_key(account: str) -> str:
 	return f"nudg:site-down:{account}"
+
+
+def _remember_site_outage(account: str) -> None:
+	try:
+		frappe.cache().set_value(_down_key(account), "1", expires_in_sec=_DOWN_TTL)
+	except Exception:
+		pass
 
 
 def _clear_down(account: str) -> None:

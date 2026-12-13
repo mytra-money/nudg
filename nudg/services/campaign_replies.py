@@ -18,30 +18,31 @@ def phone_digits(phone: str | None) -> str:
 	return re.sub(r"\D", "", str(phone or ""))
 
 
-def set_audience_unsubscribed(phone: str | None, unsubscribed: int) -> int:
-	"""Tick or clear Unsubscribed on every audience row for this phone."""
+def set_audience_unsubscribed(phone: str | None, unsubscribed: int, account: str | None) -> int:
+	"""Update audience entries belonging to this WhatsApp account."""
 	digits = phone_digits(phone)
-	if not digits or not frappe.db.exists("DocType", "WA Recipient"):
+	if not account or not digits or not frappe.db.exists("DocType", "WA Recipient"):
 		return 0
 	if not frappe.db.has_column("WA Recipient", "unsubscribed"):
 		return 0
-	rows = frappe.get_all(
-		"WA Recipient",
-		filters={"parenttype": ["in", ["WA Campaign", "WA Recipient List"]]},
-		fields=["name", "mobile_number", "unsubscribed"],
-		limit_page_length=0,
-	)
-	if not isinstance(rows, list):
-		return 0
-	changed = 0
 	flag = 1 if unsubscribed else 0
-	for row in rows:
-		if phone_digits(row.get("mobile_number")) != digits:
+	changed = 0
+	for parenttype in ("WA Campaign", "WA Recipient List"):
+		if not frappe.db.exists("DocType", parenttype):
 			continue
-		if int(row.get("unsubscribed") or 0) == flag:
+		parents = frappe.get_all(parenttype, filters={"whatsapp_account": account}, pluck="name")
+		if not parents:
 			continue
-		frappe.db.set_value("WA Recipient", row.get("name"), "unsubscribed", flag, update_modified=False)
-		changed += 1
+		rows = frappe.get_all(
+			"WA Recipient",
+			filters={"parenttype": parenttype, "parent": ["in", parents]},
+			fields=["name", "mobile_number", "unsubscribed"],
+			limit_page_length=0,
+		)
+		for row in rows:
+			if phone_digits(row.get("mobile_number")) == digits and int(row.get("unsubscribed") or 0) != flag:
+				frappe.db.set_value("WA Recipient", row["name"], "unsubscribed", flag, update_modified=False)
+				changed += 1
 	return changed
 
 
@@ -144,9 +145,9 @@ def _row_flag(row) -> int:
 	return 1 if value else 0
 
 
-def stop_drip_on_reply(phone: str | None) -> int:
+def stop_drip_on_reply(phone: str | None, account: str | None) -> int:
 	"""Tick Unsubscribed for this phone on campaigns that stop when a customer replies."""
-	if not phone or not frappe.db.exists("DocType", "WA Campaign"):
+	if not phone or not account or not frappe.db.exists("DocType", "WA Campaign"):
 		return 0
 	if not frappe.db.has_column("WA Campaign", "stop_on_reply"):
 		return 0
@@ -154,18 +155,18 @@ def stop_drip_on_reply(phone: str | None) -> int:
 		return 0
 	names = frappe.get_all(
 		"WA Campaign",
-		filters={"stop_on_reply": 1, "status": ["not in", ["Completed", "Cancelled"]]},
+		filters={"whatsapp_account": account, "stop_on_reply": 1, "status": ["not in", ["Completed", "Cancelled"]]},
 		pluck="name",
 	)
 	if not isinstance(names, list):
 		return 0
 	changed = 0
 	for name in names:
-		changed += _stop_one_campaign(name, phone)
+		changed += _stop_one_campaign(name, phone, account)
 	return changed
 
 
-def _stop_one_campaign(name: str, phone: str) -> int:
+def _stop_one_campaign(name: str, phone: str, account: str) -> int:
 	meta = frappe.db.get_value("WA Campaign", name, ["status", "recipient_type", "recipient"], as_dict=True) or {}
 	recipients = frappe.get_all(
 		"WA Recipient",
@@ -199,8 +200,7 @@ def _stop_one_campaign(name: str, phone: str) -> int:
 	if not plan.get("matched"):
 		return 0
 	# Any reply stops the rest of the drip. No confirmation is sent.
-	# The tick is written on this campaign and on every recipient list for the phone.
-	changed = set_audience_unsubscribed(phone, 1)
+	changed = set_audience_unsubscribed(phone, 1, account)
 	if plan["cancel"]:
 		frappe.db.set_value("WA Campaign", name, "status", "Cancelled", update_modified=False)
 	return changed

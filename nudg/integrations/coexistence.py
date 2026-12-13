@@ -221,7 +221,10 @@ def _save_remote(account: str, row: dict) -> bool:
 def _save_local(account: str, row: dict, pending: bool) -> None:
 	message_id = str(row["message_id"])
 	try:
-		existing = frappe.db.get_value("WA Message", {"message_id": message_id}, ["name", "message"], as_dict=True)
+		existing = frappe.db.get_value(
+			"WA Message", {"message_id": message_id, "whatsapp_account": account}, ["name", "message"],
+			as_dict=True,
+		)
 	except Exception:
 		existing = None
 	if isinstance(existing, dict) and existing.get("name"):
@@ -645,26 +648,48 @@ def _timestamp(raw) -> str | None:
 	return site_timestamp(raw)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def save_on_client(doc: dict | str) -> str:
 	"""Store a mirrored message on this site without running the chatbot."""
-	if frappe.session.user in (None, "Guest"):
-		frappe.throw("Log in to store a WhatsApp message.", frappe.PermissionError)
+	from nudg.integrations.site_store import check_client_message_scope
+	from nudg.integrations.whatsapp.adapter import lock_message_profile, validate_message_reference
+
 	if isinstance(doc, str):
 		import json
 
 		doc = json.loads(doc)
-	if not isinstance(doc, dict) or not doc.get("message_id"):
+	if not isinstance(doc, dict) or doc.get("doctype") != "WA Message" or not doc.get("message_id"):
 		frappe.throw("A WhatsApp message is required.")
-	existing = frappe.db.get_value("WA Message", {"message_id": doc.get("message_id")}, "name")
+	fields = (
+		"to", "whatsapp_account", "message_id", "message", "direction", "status", "timestamp",
+		"is_template", "template_body_parameters", "template_header_parameters", "media_id", "mime_type",
+		"media_url", "reaction", "context_message_id",
+	)
+	message = frappe.new_doc("WA Message")
+	message.update({field: doc[field] for field in fields if field in doc})
+	check_client_message_scope(message, "create")
+	lock_message_profile(message.to)
+	existing = frappe.db.get_value(
+		"WA Message", {"whatsapp_account": message.whatsapp_account, "message_id": message.message_id}, "name",
+		for_update=True,
+	)
 	if existing:
 		return str(existing)
-	message = frappe.get_doc(doc)
-	message.flags.ignore_permissions = True
+	if doc.get("attach"):
+		file = frappe.get_doc("File", doc["attach"])
+		file.check_permission("read")
+		if file.attached_to_doctype != "WA Profile" or file.attached_to_name != message.to or not file.is_private:
+			frappe.throw("The attachment must be a private file on this WhatsApp profile.", frappe.PermissionError)
+		message.attach = file.name
+		message.media_url = file.file_url
+	if doc.get("reference_doctype") and doc.get("reference_docname"):
+		validate_message_reference(doc["reference_doctype"], doc["reference_docname"])
+		message.reference_doctype = doc["reference_doctype"]
+		message.reference_docname = doc["reference_docname"]
 	message.flags.ignore_chatbot = True
 	message.flags.nudg_mirrored = True
 	message.flags.nudg_skip_client_sync = True
-	message.insert(ignore_permissions=True)
+	message.insert()
 	if message.direction == "Outgoing":
 		frappe.db.set_value("WA Message", message.name, "docstatus", 1, update_modified=False)
 	return message.name

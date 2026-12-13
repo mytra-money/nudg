@@ -100,10 +100,8 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 	# =========================================================================
 
 	def test_ast_no_direct_whatsapp_imports_outside_adapter(self):
-		"""Verify that no files in `nudg` import `whatsapp` outside `adapter.py`."""
+		"""Keep official WhatsApp dependencies inside integration modules."""
 		base_dir = Path(__file__).resolve().parent.parent  # nudg package root
-		adapter_path = base_dir / "integrations" / "whatsapp" / "adapter.py"
-
 		forbidden_imports: list[tuple[str, int, str]] = []
 
 		for root, _, files in os.walk(base_dir):
@@ -111,8 +109,8 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 				if not file_name.endswith(".py"):
 					continue
 				file_path = Path(root) / file_name
-				if file_path.resolve() == adapter_path.resolve():
-					continue  # adapter.py is the designated bridge
+				if file_path.relative_to(base_dir).parts[0] in ("integrations", "tests"):
+					continue
 
 				with open(file_path, "r", encoding="utf-8") as f:
 					try:
@@ -155,7 +153,11 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 
 	def test_campaign_runner_scrubs_token_from_error_message(self):
 		"""Verify access tokens (EAAB...) are never saved in campaign recipient errors or last_error."""
-		mock_doc = MagicMock()
+		mock_doc = frappe._dict(
+			name="CAMP-SEC-TEST", status="Draft", template="hello_world", whatsapp_account="WA-1",
+			save=MagicMock(),
+		)
+		self.mock_db.get_value.return_value = frappe._dict(status="Approved", whatsapp_account="WA-1", language="en")
 		mock_doc.name = "CAMP-SEC-TEST"
 		mock_doc.status = "Draft"
 		mock_doc.template = "hello_world"
@@ -244,7 +246,9 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 		self.mock_db.exists.return_value = False
 
 		try:
-			resp = webhook._handle_verification()
+			self.mock_request.method = "GET"
+			with patch("frappe.get_single", return_value={"webhook_verify_token": "different-token"}):
+				resp = webhook.handler()
 			self.assertIsInstance(resp, Response)
 			self.assertEqual(resp.status_code, 403)
 		finally:
@@ -343,7 +347,7 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 		frappe.local.session.user = "unauthorized_user@example.com"
 		self.mock_db.exists.return_value = True
 
-		with patch("nudg.api.has_app_permission", return_value=False):
+		with patch("frappe.get_list", return_value=[]):
 			# Should reject unauthorized user attempting to emit presence
 			with self.assertRaises(frappe.PermissionError):
 				api.publish_presence("prof_123", "typing")
@@ -368,9 +372,17 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 			"is_template": 0,
 		})
 
-		with patch("frappe.get_list", return_value=[frappe._dict(name="prof_123", profile_name="Customer John")]), \
+		visible = frappe._dict(name="prof_123", profile_name="Customer John", whatsapp_account="WA-1")
+		with patch("frappe.get_list", side_effect=lambda dt, **kw: [visible] if dt == "WA Profile" else [sample_message]), \
 		     patch("frappe.has_permission", return_value=True), \
-		     patch("nudg.api.adapter.get_messages", return_value=[sample_message]):
+		     patch("nudg.api._readable_accounts", return_value=["WA-1"]), \
+		     patch("nudg.api._get_conversation_notes", return_value=[]), \
+		     patch("nudg.api.chatbot.get_bot_status", return_value={}), \
+		     patch("nudg.api._enqueue_read_receipts"), \
+		     patch("nudg.api._profile_links", return_value=[]), \
+		     patch("nudg.api._thread_window", return_value={}), \
+		     patch("nudg.integrations.site_store.thread_messages", return_value=None), \
+		     patch("nudg.services.directory.recipient_lists_for_profile", return_value=[]):
 
 			thread = api.get_thread("prof_123")
 
@@ -393,7 +405,12 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 		with patch("nudg.api._ready", return_value=True), \
 		     patch("frappe.has_permission", return_value=True), \
 		     patch("frappe.get_list") as mock_get_list, \
-		     patch("nudg.services.assignments.get_conversation_map", return_value={}):
+		     patch("nudg.services.assignments.get_conversation_map", return_value={}), \
+		     patch("nudg.api._latest_previews", return_value=({"prof_123": preview_message}, {})), \
+		     patch("nudg.api._default_account", return_value=None), \
+		     patch("nudg.api._accounts", return_value=[]), \
+		     patch("nudg.api._unread_counts", return_value={}), \
+		     patch("nudg.api.chatbot.bot_status_for_profiles", return_value={"prof_123": {}}):
 
 			# Return profile then messages, empty for other doctypes
 			mock_get_list.side_effect = lambda dt, *args, **kwargs: (
@@ -423,6 +440,7 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 			catalog_id="CATALOG_123",
 			sections=[{"title": "Electronics", "product_items": [{"product_retailer_id": "SKU_1"}]}],
 			body_text="Our latest electronics",
+			header_text="New arrivals",
 		)
 		mpm_str = json.dumps(mpm)
 		self.assertNotIn("note", mpm_str.lower())
@@ -440,45 +458,17 @@ class TestAdversarialM2Contracts(unittest.TestCase):
 	# 5. PRESENCE SPOOFING & MALFORMED ACTION INJECTION CHALLENGES
 	# =========================================================================
 
-	def test_presence_sql_injection_payload_does_not_execute_sql(self):
-		"""Verify SQL injection payloads in publish_presence do not execute SQL queries."""
-		sql_injection_conv = "conv_1'; DROP TABLE `tabUser`; --"
-		sql_injection_action = "typing'; SELECT * FROM `tabUser`; --"
+	def test_invalid_presence_action_is_rejected_before_lookup(self):
+		with patch("frappe.get_list") as lookup, patch("nudg.api.publish_account_event") as publish:
+			with self.assertRaises(frappe.ValidationError):
+				api.publish_presence("PROFILE-1", "unsupported")
+		lookup.assert_not_called()
+		publish.assert_not_called()
 
-		with patch("frappe.publish_realtime") as mock_realtime:
-			res = api.publish_presence(sql_injection_conv, sql_injection_action)
-
-		self.assertEqual(res.get("status"), "published")
-		# Verify mock_db.sql was NEVER called with injection payload
-		for call_args in self.mock_db.sql.call_args_list:
-			query = call_args[0][0]
-			self.assertNotIn("DROP TABLE", query)
-			self.assertNotIn("tabUser", query)
-
-	def test_presence_arbitrary_event_spoofing_prevented(self):
-		"""Verify publish_presence validates action and prevents arbitrary realtime event spoofing."""
-		# Adversary tries to forge arbitrary system-level realtime events
-		malicious_action = "nudg_system_reboot"
-
-		with patch("frappe.publish_realtime") as mock_realtime:
-			res = api.publish_presence("prof_123", malicious_action)
-			published_event = res.get("event")
-
-		# Presence API should restrict events to legitimate presence events
-		self.assertIn(
-			published_event,
-			("nudg_agent_typing", "nudg_agent_viewing"),
-			f"Arbitrary realtime event spoofed! Emitted: {published_event}",
-		)
-
-	def test_presence_non_existent_conversation_rejected(self):
-		"""Verify publish_presence rejects non-existent conversation IDs."""
-		non_existent_conv = "NON_EXISTENT_CONV_999999"
-		self.mock_db.exists.return_value = False
-
-		# Should raise DoesNotExistError or ValidationError for non-existent conversation
-		with self.assertRaises((frappe.DoesNotExistError, frappe.ValidationError)):
-			api.publish_presence(non_existent_conv, "typing")
+	def test_presence_nonexistent_conversation_is_rejected(self):
+		with patch("frappe.get_list", return_value=[]):
+			with self.assertRaises(frappe.PermissionError):
+				api.publish_presence("MISSING", "typing")
 
 	def test_presence_empty_and_whitespace_validation(self):
 		"""Verify publish_presence throws validation error on empty or whitespace arguments."""

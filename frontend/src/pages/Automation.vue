@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Badge, Button, Checkbox, Dialog, FormControl, Switch, TabButtons, TimePicker, dialog, toast } from 'frappe-ui'
+import { Badge, Button, Checkbox, Dialog, FormControl, ItemListRow, Select, Switch, TabButtons, TimePicker, dialog, toast } from 'frappe-ui'
+import AccountSelect from '@/components/AccountSelect.vue'
 import DeskCard from '@/components/desk/DeskCard.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import MetaFlowsPanel from '@/components/MetaFlowsPanel.vue'
-import { formatDay, formatTime, rawErrorText } from '@/utils/format'
+import { formatDay, formatTime } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { displayTitle } from '@/utils/titles'
 import {
   cancelChatbotSession,
@@ -42,11 +44,7 @@ const bot = ref({
   business_hours_only: 0,
   out_of_hours_message: '',
   business_hours: [] as HourRow[],
-  enable_ai: 0,
-  ai_provider: '',
-  has_ai_key: 0,
-  ai_api_key: '',
-  ai_model: '',
+
   session_timeout_minutes: 30,
   excluded_numbers: '',
 })
@@ -63,13 +61,6 @@ const tabOptions: { value: Tab; label: string }[] = [
   { value: 'keywords', label: 'Keywords' },
   { value: 'flows', label: 'Meta Flows' },
   { value: 'handoffs', label: 'Handoffs' },
-]
-const providerOptions = [
-  { label: 'Select', value: '' },
-  { label: 'OpenAI', value: 'OpenAI' },
-  { label: 'Anthropic', value: 'Anthropic' },
-  { label: 'Google', value: 'Google' },
-  { label: 'Custom', value: 'Custom' },
 ]
 const matchTypeOptions = ['Contains', 'Exact', 'Starts With'].map((value) => ({ label: value, value }))
 const responseTypeOptions = [
@@ -102,16 +93,21 @@ function clock(value: string) {
   return (value || '').slice(0, 5)
 }
 
+let automationRequest = 0
+
 async function loadAccount() {
-  if (!account.value) return
+  const request = ++automationRequest
+  const selected = account.value
+  if (!selected) return
   loading.value = true
   error.value = null
   try {
     const [settings, keywordRows, handoff] = await Promise.all([
-      getChatbot(account.value),
-      listChatbotKeywords(account.value),
-      listChatbotHandoffs(account.value),
+      getChatbot(selected),
+      listChatbotKeywords(selected),
+      listChatbotHandoffs(selected),
     ])
+    if (request !== automationRequest) return
     bot.value = {
       enabled: settings.enabled || 0,
       default_response: settings.default_response || '',
@@ -122,11 +118,7 @@ async function loadAccount() {
         start_time: clock(row.start_time),
         end_time: clock(row.end_time),
       })),
-      enable_ai: settings.enable_ai || 0,
-      ai_provider: settings.ai_provider || '',
-      has_ai_key: settings.has_ai_key || 0,
-      ai_api_key: '',
-      ai_model: settings.ai_model || '',
+
       session_timeout_minutes: settings.session_timeout_minutes || 30,
       excluded_numbers: (settings.excluded_numbers || []).join('\n'),
     }
@@ -134,9 +126,9 @@ async function loadAccount() {
     transfers.value = handoff?.transfers || []
     sessions.value = handoff?.sessions || []
   } catch (err) {
-    error.value = rawErrorText(err)
+    if (request === automationRequest) error.value = errorText(err)
   } finally {
-    loading.value = false
+    if (request === automationRequest) loading.value = false
   }
 }
 
@@ -144,18 +136,16 @@ async function saveBot() {
   if (!account.value) return
   saving.value = true
   try {
-    const saved = await saveChatbot(account.value, {
+    await saveChatbot(account.value, {
       ...bot.value,
       excluded_numbers: bot.value.excluded_numbers
         .split(/[\n,]/)
         .map((item) => item.trim())
         .filter(Boolean),
     })
-    bot.value.has_ai_key = saved.has_ai_key || 0
-    bot.value.ai_api_key = ''
     toast.success('Chatbot saved')
   } catch (err) {
-    toast.error(rawErrorText(err))
+    toast.error(errorText(err))
   } finally {
     saving.value = false
   }
@@ -189,7 +179,7 @@ async function saveKeyword() {
     keywords.value = (await listChatbotKeywords(account.value)) || []
     toast.success('Keyword saved')
   } catch (err) {
-    toast.error(rawErrorText(err))
+    toast.error(errorText(err))
   } finally {
     saving.value = false
   }
@@ -212,7 +202,7 @@ async function resume(name: string) {
     transfers.value = transfers.value.map((row) => (row.name === name ? { ...row, status: 'Resumed' } : row))
     toast.success('Bot is answering this chat again')
   } catch (err) {
-    toast.error(rawErrorText(err))
+    toast.error(errorText(err))
   }
 }
 
@@ -222,7 +212,7 @@ async function cancelSession(name: string) {
     sessions.value = sessions.value.filter((row) => row.name !== name)
     toast.success('Flow stopped')
   } catch (err) {
-    toast.error(rawErrorText(err))
+    toast.error(errorText(err))
   }
 }
 
@@ -236,9 +226,16 @@ function pickAccount() {
   if (!account.value) loading.value = false
 }
 
+const initialBot = { ...bot.value }
 watch(account, () => {
-  if (account.value) loadAccount()
-})
+  automationRequest++
+  keywords.value = []
+  transfers.value = []
+  sessions.value = []
+  bot.value = { ...initialBot }
+  keywordOpen.value = false
+  if (account.value) void loadAccount()
+}, { flush: 'sync' })
 
 watch(accounts, () => {
   pickAccount()
@@ -249,6 +246,7 @@ watch(
   () => {
     pickAccount()
   },
+  { flush: 'sync' },
 )
 
 onMounted(async () => {
@@ -260,7 +258,15 @@ onMounted(async () => {
 <template>
   <DeskPage variant="scroll">
     <template #tabs>
-      <TabButtons v-model="tab" variant="underline" :options="tabOptions" />
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="min-w-0 basis-full sm:flex-1">
+          <Select v-model="tab" class="sm:hidden" aria-label="Automation section" :options="tabOptions" />
+          <TabButtons v-model="tab" class="hidden sm:flex" variant="underline" :options="tabOptions" />
+        </div>
+        <div class="w-full shrink-0 sm:w-44">
+          <AccountSelect inline />
+        </div>
+      </div>
     </template>
 
     <DeskEmpty v-if="!account" kind="account" :description="accountGateDescription" />
@@ -269,7 +275,7 @@ onMounted(async () => {
 
     <div v-else-if="tab === 'bot'" class="space-y-4">
       <div class="grid items-start gap-4 lg:grid-cols-2">
-        <DeskCard title="Set up the bot" description="Turn it on and save the reply used when no keyword or flow matches.">
+        <DeskCard title="Set up the bot" description="Turn it on and save the reply used when no keyword rule matches.">
           <template #actions>
             <Switch
               :model-value="Boolean(bot.enabled)"
@@ -338,34 +344,11 @@ onMounted(async () => {
         </DeskCard>
       </div>
 
-      <DeskCard title="AI fallback" description="Optional. The bot asks the model only after keywords and flows miss.">
-        <template #actions>
-          <Switch
-            :model-value="Boolean(bot.enable_ai)"
-            label="On"
-            @update:model-value="setFlag(bot, 'enable_ai', $event)"
-          />
-        </template>
-        <div v-if="bot.enable_ai" class="grid gap-3 sm:grid-cols-3">
-          <FormControl
-            v-model="bot.ai_provider"
-            type="select"
-            label="Provider"
-            :options="providerOptions"
-          />
-          <FormControl v-model="bot.ai_model" type="text" label="Model" placeholder="gpt-4o-mini" />
-          <FormControl
-            v-model="bot.ai_api_key"
-            type="password"
-            label="API key"
-            :placeholder="bot.has_ai_key ? 'Leave blank to keep the current key' : 'Paste the key'"
-          />
-        </div>
+      <DeskCard title="Excluded numbers">
         <FormControl
           v-model="bot.excluded_numbers"
           type="textarea"
           label="Never reply to"
-          class="mt-4"
           :rows="2"
           placeholder="One phone number per line"
         />
@@ -377,18 +360,18 @@ onMounted(async () => {
 
     <div v-else-if="tab === 'keywords'">
       <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <p class="text-xs text-ink-gray-5">A matching word sends a reply or starts a flow.</p>
+        <p class="text-xs text-ink-gray-5">A matching word or phrase sends a reply.</p>
         <Button variant="solid" theme="green" size="sm" label="Add keyword" @click="openKeyword()"/>
       </div>
       <DeskCard as="div" :padding="false" class="overflow-hidden">
-        <EmptyState v-if="!keywords.length" compact title="No keywords yet" description="A matching word sends a reply or starts a flow." />
+        <EmptyState v-if="!keywords.length" compact title="No keywords yet" description="A matching word or phrase sends a reply." />
         <div v-else class="divide-y divide-outline-gray-1">
           <ItemListRow
             v-for="row in keywords"
             :key="row.name"
             as="div"
             size="lg"
-            class="px-4 py-3 hover:bg-surface-gray-1"
+            class="flex-col !items-start px-4 py-3 hover:bg-surface-gray-1 sm:flex-row sm:!items-center"
           >
             <template #label>
               <div class="min-w-0">
@@ -397,7 +380,7 @@ onMounted(async () => {
               </div>
             </template>
             <template #suffix>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
                 <Badge :label="row.match_type" variant="subtle" theme="gray" size="sm" />
                 <Button variant="ghost" size="sm" label="Edit" @click="openKeyword(row)" />
                 <Button variant="ghost" size="sm" theme="red" label="Delete" @click="removeKeyword(row.name)" />

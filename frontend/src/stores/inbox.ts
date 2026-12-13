@@ -2,14 +2,14 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { call, createResource, toast } from 'frappe-ui'
 import { conversationStatusOf } from '@/utils/conversationStatus'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { sampleInbox, sampleLogs } from '@/mocks/sample'
 import { applyConversation, isNewIncoming, type InboxLiveEvent } from '@/stores/inboxLive'
 import { isLiveSession } from '@/stores/session'
 import { playSound } from '@/stores/sounds'
 import { getSocket, onDeskEvent } from '@/socket'
 import { accountArg as toAccountArg, chooseAccount, readSavedAccount, writeSavedAccount } from '@/utils/accountSelection'
-import { deskCacheKey } from '@/utils/deskCache'
+import { threadAccountAllowed } from '@/utils/deskCache'
 import type { Inbox, LogRow, Template } from '@/types'
 
 export interface InboxLiveHandlers {
@@ -20,7 +20,7 @@ export interface InboxLiveHandlers {
 export type PresenceRow = { user: string; name: string; typing: boolean; viewing: boolean }
 
 export const useInboxStore = defineStore('nudg-inbox', () => {
-  const account = ref(readSavedAccount() || '')
+  const account = ref(toAccountArg(readSavedAccount()) || '')
   const presence = ref<Record<string, PresenceRow[]>>({})
   const error = ref<string | null>(null)
   const loading = ref(true)
@@ -32,26 +32,25 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
 
   const inboxResource = createResource<Inbox | null>({
     url: 'nudg.api.get_inbox',
-    cache: deskCacheKey('inbox'),
     initialData: null,
     auto: false,
   })
 
   const logsResource = createResource<LogRow[]>({
     url: 'nudg.api.get_logs',
-    cache: deskCacheKey('logs'),
     initialData: [],
     auto: false,
   })
 
   const templatesResource = createResource<Template[]>({
     url: 'nudg.api.get_templates',
-    cache: deskCacheKey('templates'),
     initialData: [],
     auto: false,
   })
 
   let conversationOffset = 0
+  let inboxRequest = 0
+  let logsRequest = 0
 
   const inbox = computed({
     get: () => {
@@ -79,9 +78,47 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
     return toAccountArg(account.value)
   }
 
-  function fetchTemplates() {
-    if (!isLiveSession()) return Promise.resolve()
-    return templatesResource.fetch({ account: accountArg() }).catch(() => undefined)
+  function accountInScope(name: string | null | undefined) {
+    return threadAccountAllowed(name, inboxResource.data?.accounts, account.value)
+  }
+
+  async function fetchInbox() {
+    const request = ++inboxRequest
+    const selected = accountArg()
+    try {
+      const data = await call<Inbox>('nudg.api.get_inbox', { account: selected })
+      if (request !== inboxRequest) return
+      inboxResource.setData({
+        ...data,
+        conversations: data.conversations.filter((row) =>
+          threadAccountAllowed(row.profile.whatsapp_account, data.accounts, selected),
+        ),
+      })
+      conversationOffset = data.conversations.length
+      error.value = null
+      syncTabTitle()
+      void fetchTemplates(selected, request)
+    } catch (caught) {
+      if (request !== inboxRequest) return
+      inboxResource.setData(null)
+      templatesResource.setData([])
+      logsResource.setData([])
+      logsRequest++
+      error.value = errorText(caught)
+      const context = await call<Inbox>('nudg.api.get_inbox_context').catch(() => null)
+      if (request !== inboxRequest) return
+      inboxResource.setData(context)
+      throw caught
+    }
+  }
+
+  async function fetchTemplates(selected: string | undefined, request: number) {
+    try {
+      const rows = await call<Template[]>('nudg.api.get_templates', { account: selected })
+      if (request === inboxRequest) templatesResource.setData(rows)
+    } catch {
+      if (request === inboxRequest) templatesResource.setData([])
+    }
   }
 
   function syncTabTitle() {
@@ -94,7 +131,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
   function applyPresence(data: Record<string, unknown>, kind: 'typing' | 'viewing') {
     const id = String(data?.conversation_id || '')
     const actor = String(data?.user || '')
-    if (!id || !actor || actor === window.user) return
+    if (!id || !accountInScope(String(data?.account || '')) || !actor || actor === window.user) return
     const current = presence.value[id] || []
     const others = current.filter((row) => row.user !== actor)
     if (data.active) {
@@ -118,8 +155,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
     const current = inbox.value
     const card = event.conversation
     if (!current || !card?.profile?.name) return
-    const account = card.profile.whatsapp_account
-    if (account && !current.accounts.some((row) => row.name === account)) return
+    if (!accountInScope(card.profile.whatsapp_account) || error.value) return
     const previous = current.conversations.find((row) => row.profile.name === card.profile.name)
     if (isNewIncoming(previous, event)) playSound('receive')
     inboxResource.setData({
@@ -169,7 +205,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
 
   async function load() {
     bindRealtime()
-    if (started.value && inbox.value) return
+    if (started.value && (loading.value || (inbox.value && !error.value))) return
     started.value = true
     loading.value = true
     error.value = null
@@ -182,21 +218,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
         writeSavedAccount(next)
         return
       }
-      const remembered = readSavedAccount()
-      if (remembered) account.value = remembered
-      await inboxResource.fetch({ account: accountArg() })
-      conversationOffset = inboxResource.data?.conversations?.length || 0
-      void fetchTemplates()
-      const next = chooseAccount(inboxResource.data?.accounts || [], remembered)
-      if (next !== account.value) {
-        account.value = next
-        writeSavedAccount(next)
-        await inboxResource.fetch({ account: accountArg() })
-        conversationOffset = inboxResource.data?.conversations?.length || 0
-        void fetchTemplates()
-      } else if (next) {
-        writeSavedAccount(next)
-      }
+      await fetchInbox()
     } catch (caught) {
       error.value = errorText(caught)
     } finally {
@@ -209,10 +231,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
   async function refresh(options?: { silent?: boolean }) {
     if (!isLiveSession()) return
     try {
-      await inboxResource.fetch({ account: accountArg() })
-      conversationOffset = inboxResource.data?.conversations?.length || 0
-      void fetchTemplates()
-      syncTabTitle()
+      await fetchInbox()
     } catch (caught) {
       if (!options?.silent) toast.error(errorText(caught))
     }
@@ -227,24 +246,26 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
         row.profile.name === profileName ? { ...row, unread_count: 0 } : row,
       ),
     })
+    syncTabTitle()
   }
 
   async function setAccount(name: string) {
-    const next = name && name !== 'all' ? name : chooseAccount(inbox.value?.accounts || [], null)
-    if (!next) {
-      account.value = ''
-      writeSavedAccount('')
-      return
+    const next = name && name !== 'all' ? name : ''
+    if (account.value === next) return
+    const current = inboxResource.data
+    if (isLiveSession()) {
+      if (current) inboxResource.setData({ ...current, conversations: [], has_more: false })
+      templatesResource.setData([])
+      logsResource.setData([])
+      logsRequest++
+      presence.value = {}
     }
     account.value = next
-    writeSavedAccount(account.value)
-    const selected = accountArg()
-    if (!isLiveSession() || !inbox.value) return
+    writeSavedAccount(next || 'all')
+    syncTabTitle()
+    if (!isLiveSession()) return
     try {
-      await inboxResource.fetch({ account: selected })
-      conversationOffset = inboxResource.data?.conversations?.length || 0
-      void fetchTemplates()
-      syncTabTitle()
+      await fetchInbox()
     } catch (caught) {
       toast.error(errorText(caught))
     }
@@ -257,7 +278,9 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
     }
     try {
       if (inbox.value && inbox.value.can_read_logs === false) return
-      await logsResource.fetch({ account: accountArg() })
+      const request = ++logsRequest
+      const rows = await call<LogRow[]>('nudg.api.get_logs', { account: accountArg() })
+      if (request === logsRequest) logsResource.setData(rows)
     } catch {
       // The logs page explains a permission error. Inbox startup does not wait on it.
     }
@@ -266,17 +289,22 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
   async function loadMoreConversations() {
     const current = inboxResource.data
     if (!current?.has_more || !isLiveSession()) return
+    const request = inboxRequest
+    const offset = conversationOffset
     const page = await call<Inbox>('nudg.api.get_inbox', {
       account: accountArg(),
-      start: conversationOffset,
+      start: offset,
       limit: 30,
     })
-    const seen = new Set((current.conversations || []).map((row) => row.profile.name))
-    const extra = (page?.conversations || []).filter((row) => row.profile?.name && !seen.has(row.profile.name))
+    if (request !== inboxRequest || offset !== conversationOffset) return
+    const latest = inboxResource.data
+    if (!latest) return
+    const seen = new Set((latest.conversations || []).map((row) => row.profile.name))
+    const extra = (page?.conversations || []).filter((row) => row.profile?.name && accountInScope(row.profile.whatsapp_account) && !seen.has(row.profile.name))
     conversationOffset += page?.conversations?.length || 0
     inboxResource.setData({
-      ...current,
-      conversations: [...(current.conversations || []), ...extra],
+      ...latest,
+      conversations: [...(latest.conversations || []), ...extra],
       has_more: Boolean(page?.has_more),
     })
     syncTabTitle()
@@ -294,6 +322,7 @@ export const useInboxStore = defineStore('nudg-inbox', () => {
     logsResource,
     templatesResource,
     accountArg,
+    accountInScope,
     syncTabTitle,
     bindLive,
     load,

@@ -16,6 +16,8 @@ from typing import Any
 import frappe
 from frappe import _
 
+from nudg.security import publish_account_event
+
 
 def on_wa_message(doc, method=None):
 	"""Notify the inbox, apply consent keywords, and update campaign delivery."""
@@ -34,7 +36,8 @@ def on_wa_message(doc, method=None):
 		# Realtime broadcast for incoming messages
 		if doc.direction == "Incoming":
 			try:
-				frappe.publish_realtime(
+				publish_account_event(
+					doc.whatsapp_account,
 					"nudg_message",
 					{
 						"record_name": doc.name,
@@ -71,14 +74,15 @@ def on_wa_message(doc, method=None):
 				from nudg.chatbot.processor import customer_phone
 				from nudg.services.campaign_replies import stop_drip_on_reply
 
-				stop_drip_on_reply(customer_phone(doc))
+				stop_drip_on_reply(customer_phone(doc), doc.whatsapp_account)
 			except Exception:
 				pass
 
 	elif method == "on_update":
 		# Status update broadcast
 		try:
-			frappe.publish_realtime(
+			publish_account_event(
+				doc.whatsapp_account,
 				"nudg_message_status",
 				{
 					"message_id": doc.message_id or doc.name,

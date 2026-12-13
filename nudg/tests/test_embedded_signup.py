@@ -9,6 +9,31 @@ from unittest.mock import MagicMock, patch
 import frappe
 
 from nudg.integrations import embedded_signup
+from nudg.nudg.doctype.wa_signup_settings.wa_signup_settings import WASignupSettings
+from nudg.patches.v1_0.restrict_site_and_retired_settings import execute
+
+
+class TestSiteSettings(unittest.TestCase):
+	def test_enabled_signup_requires_well_formed_meta_configuration(self):
+		doc = WASignupSettings.__new__(WASignupSettings)
+		doc.enabled = 1
+		values = {"app_id": "123", "config_id": "456", "graph_api_version": "v26.0"}
+		for field in values:
+			with self.subTest(field=field):
+				doc.__dict__.update(values)
+				setattr(doc, field, "invalid")
+				with self.assertRaises(frappe.ValidationError):
+					doc.validate()
+		doc.__dict__.update(values)
+		doc.validate()
+
+	def test_restriction_migration_revokes_legacy_document_shares(self):
+		with patch.object(frappe.db, "delete") as delete, patch.object(frappe, "clear_cache"):
+			execute()
+
+		for doctype in ("WA Settings", "WA Signup Settings", "WA AI Context"):
+			with self.subTest(doctype=doctype):
+				delete.assert_any_call("DocShare", {"share_doctype": doctype})
 
 
 class TestEmbeddedSignup(unittest.TestCase):
@@ -189,7 +214,9 @@ class TestEmbeddedSignup(unittest.TestCase):
 	def test_complete_signup_prefers_messaging_account_id(
 		self, _settings, _exchange, _phone, finish, payment, upsert
 	):
-		with patch.object(embedded_signup.frappe.db, "get_value", return_value="+15550100"):
+		with patch.object(embedded_signup.frappe.db, "get_value", side_effect=lambda *args: (
+			None if args[:1] == ("WA Account",) else "+15550100"
+		)):
 			result = embedded_signup.complete_signup(
 				"code",
 				waba_id="100",
@@ -236,7 +263,9 @@ class TestEmbeddedSignup(unittest.TestCase):
 	def test_complete_signup_cloud_default_still_skips_register_on_biz_app(
 		self, _settings, _exchange, _phone, finish, payment, upsert, _sync
 	):
-		with patch.object(embedded_signup.frappe.db, "get_value", return_value="+15550100"):
+		with patch.object(embedded_signup.frappe.db, "get_value", side_effect=lambda *args: (
+			None if args[:1] == ("WA Account",) else "+15550100"
+		)):
 			result = embedded_signup.complete_signup(
 				"code",
 				waba_id="100",
@@ -282,6 +311,7 @@ class TestEmbeddedSignup(unittest.TestCase):
 			patch.object(embedded_signup.frappe, "get_doc", return_value=doc),
 			patch.object(embedded_signup.frappe, "get_meta", return_value=meta),
 			patch.object(embedded_signup.frappe, "get_single", return_value=settings),
+			patch.object(embedded_signup.frappe.utils, "now_datetime"),
 			patch.object(
 				embedded_signup,
 				"public_config",
@@ -445,3 +475,96 @@ class TestEmbeddedSignupLock(unittest.TestCase):
 		):
 			with self.assertRaises(frappe.ValidationError):
 				embedded_signup.block_embedded_signup_rename(doc, "before_rename", "15551212", "Support")
+
+
+class TestMetaDiagnostics(unittest.TestCase):
+	def test_paid_message_error_gives_actionable_billing_guidance(self):
+		exc = embedded_signup.EmbeddedSignupError(
+			"generic",
+			"(#10) User cannot access paid message account",
+			code=10,
+		)
+		issue = embedded_signup.classify_meta_issue("phone_registration", exc)
+		self.assertEqual(issue["code"], 10)
+		self.assertIn("Paid message", issue["title"])
+		self.assertIn("Billing & Payments", issue["action"])
+
+	@patch("nudg.integrations.embedded_signup._graph")
+	def test_diagnose_connection_flags_missing_app_and_override(self, graph):
+		graph.side_effect = [
+			{"status": "CONNECTED", "quality_rating": "GREEN"},
+			{
+				"data": [
+					{
+						"whatsapp_business_api_data": {"id": "999", "name": "OtherApp"},
+						"override_callback_uri": "https://other.example/webhook",
+					}
+				]
+			},
+		]
+		mock_db = MagicMock()
+		mock_db.exists.return_value = True
+		mock_db.get_single_value.return_value = "verify-tok"
+		with (
+			patch.object(embedded_signup.frappe, "db", mock_db),
+			patch.object(embedded_signup, "_read_webhook_secret", return_value="test-secret"),
+		):
+			diag = embedded_signup.diagnose_connection(
+				waba_id="12345",
+				phone_number_id="67890",
+				token="EAABtest",
+				app_id="752752485429112",
+				version="v26.0",
+			)
+		self.assertFalse(diag["ready"])
+		self.assertFalse(diag["checks"]["app_subscribed"])
+		steps = {item["step"] for item in diag["issues"]}
+		self.assertIn("webhook_subscription", steps)
+		self.assertIn("other_app_subscribed", steps)
+
+	@patch("nudg.integrations.embedded_signup._graph")
+	def test_diagnose_connection_requires_ids_to_verify_subscription(self, graph):
+		graph.return_value = {"status": "CONNECTED"}
+		mock_db = MagicMock()
+		mock_db.exists.return_value = True
+		mock_db.get_single_value.return_value = "configured"
+		with (
+			patch.object(embedded_signup.frappe, "db", mock_db),
+			patch.object(embedded_signup, "_read_webhook_secret", return_value="test-secret"),
+		):
+			for waba_id, app_id in (("", "123"), ("123", "")):
+				with self.subTest(waba_id=waba_id, app_id=app_id):
+					diag = embedded_signup.diagnose_connection(
+						waba_id=waba_id,
+						phone_number_id="67890",
+						token="EAABtest",
+						app_id=app_id,
+						version="v26.0",
+					)
+					self.assertFalse(diag["ready"])
+					self.assertIsNone(diag["checks"]["app_subscribed"])
+					self.assertEqual(diag["issues"][0]["step"], "webhook_subscription")
+
+	@patch("nudg.integrations.embedded_signup._graph")
+	def test_diagnose_connection_ready_when_subscribed_and_connected(self, graph):
+		graph.side_effect = [
+			{"status": "CONNECTED", "quality_rating": "GREEN"},
+			{"data": [{"whatsapp_business_api_data": {"id": "752752485429112", "name": "Nudg"}}]},
+		]
+		mock_db = MagicMock()
+		mock_db.exists.return_value = True
+		mock_db.get_single_value.return_value = "verify-tok"
+		with (
+			patch.object(embedded_signup.frappe, "db", mock_db),
+			patch.object(embedded_signup, "_read_webhook_secret", return_value="test-secret"),
+		):
+			diag = embedded_signup.diagnose_connection(
+				waba_id="12345",
+				phone_number_id="67890",
+				token="EAABtest",
+				app_id="752752485429112",
+				version="v26.0",
+			)
+		self.assertTrue(diag["ready"])
+		self.assertEqual(diag["health"], "ready")
+		self.assertEqual(diag["issues"], [])

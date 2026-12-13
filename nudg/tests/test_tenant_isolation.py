@@ -21,10 +21,15 @@ from nudg.nudg.doctype.wa_catalog_item.wa_catalog_item import WACatalogItem
 class TestTenantIsolation(unittest.TestCase):
 	def setUp(self):
 		super().setUp()
-		frappe.local.flags = frappe._dict(mute_messages=True, in_test=True)
-		frappe.local.session = frappe._dict(user="agent_a@example.com")
 		self.mock_db = MagicMock()
-		frappe.local.db = self.mock_db
+		context = patch.multiple(
+			frappe.local,
+			flags=frappe._dict(mute_messages=True, in_test=True),
+			session=frappe._dict(user="agent_a@example.com"),
+			db=self.mock_db,
+		)
+		context.start()
+		self.addCleanup(context.stop)
 
 	def test_administrator_bypasses_tenant_isolation(self):
 		"""Administrator always has access regardless of account permissions."""
@@ -54,12 +59,12 @@ class TestTenantIsolation(unittest.TestCase):
 		     patch("nudg.security.get_user_wa_accounts", return_value=["ACC-ALPHA"]):
 			self.assertFalse(has_tenant_permission(doc, user="agent_a@example.com"))
 
-	def test_has_tenant_permission_allows_unassigned_document(self):
-		"""Documents without account restriction (global/unassigned) are accessible."""
+	def test_has_tenant_permission_rejects_an_unassigned_profile(self):
+		"""WhatsApp profiles without an account are hidden from agents."""
 		doc = frappe._dict({"doctype": "WA Profile", "whatsapp_account": None})
 		with patch("nudg.security._get_roles", return_value=["WhatsApp User"]), \
 		     patch("nudg.security.get_user_wa_accounts", return_value=["ACC-ALPHA"]):
-			self.assertTrue(has_tenant_permission(doc, user="agent_a@example.com"))
+			self.assertFalse(has_tenant_permission(doc, user="agent_a@example.com"))
 
 	def test_tenant_conversation_query_filters_by_allowed_accounts(self):
 		"""Query builder produces SQL condition restricting to user accounts."""

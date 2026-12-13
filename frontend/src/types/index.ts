@@ -144,6 +144,10 @@ export interface BotStatus {
 }
 
 export interface Conversation {
+  channel?: 'whatsapp' | 'web_widget'
+  channelId?: string
+  inbox_label?: string
+  last_activity?: string
   profile: Profile
   preview: ChatMessage | null
   has_messages?: boolean

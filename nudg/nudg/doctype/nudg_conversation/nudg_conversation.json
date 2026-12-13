@@ -1,0 +1,187 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-07 05:15:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "inbox",
+  "contact",
+  "status",
+  "column_break_main",
+  "source_id",
+  "pubsub_token",
+  "hmac_verified",
+  "section_break_timing",
+  "snoozed_until",
+  "last_incoming_at",
+  "last_message_at",
+  "last_message_details",
+  "unread_count",
+  "section_break_links",
+  "linked_doctype",
+  "linked_document",
+  "section_break_csat",
+  "csat_rating",
+  "csat_feedback"
+ ],
+ "fields": [
+  {
+   "fieldname": "inbox",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Inbox",
+   "options": "Nudg Inbox",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "contact",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Contact",
+   "options": "Contact",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "default": "Open",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "label": "Status",
+   "options": "Open\nPending\nSnoozed\nResolved",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "column_break_main",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "source_id",
+   "fieldtype": "Data",
+   "label": "Source ID",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "pubsub_token",
+   "fieldtype": "Data",
+   "label": "Pubsub Token",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "hmac_verified",
+   "fieldtype": "Check",
+   "label": "HMAC Verified"
+  },
+  {
+   "fieldname": "section_break_timing",
+   "fieldtype": "Section Break",
+   "label": "Activity & Snooze"
+  },
+  {
+   "fieldname": "snoozed_until",
+   "fieldtype": "Datetime",
+   "label": "Snoozed Until"
+  },
+  {
+   "fieldname": "last_incoming_at",
+   "fieldtype": "Datetime",
+   "label": "Last Incoming At"
+  },
+  {
+   "fieldname": "last_message_at",
+   "fieldtype": "Datetime",
+   "label": "Last Message At",
+   "search_index": 1
+  },
+  {
+   "fieldname": "last_message_details",
+   "fieldtype": "JSON",
+   "label": "Last Message Details"
+  },
+  {
+   "default": "0",
+   "fieldname": "unread_count",
+   "fieldtype": "Int",
+   "label": "Unread Count"
+  },
+  {
+   "fieldname": "section_break_links",
+   "fieldtype": "Section Break",
+   "label": "Linked Document"
+  },
+  {
+   "fieldname": "linked_doctype",
+   "fieldtype": "Link",
+   "label": "Linked DocType",
+   "options": "DocType"
+  },
+  {
+   "fieldname": "linked_document",
+   "fieldtype": "Dynamic Link",
+   "label": "Linked Document",
+   "options": "linked_doctype"
+  },
+  {
+   "fieldname": "section_break_csat",
+   "fieldtype": "Section Break",
+   "label": "CSAT"
+  },
+  {
+   "fieldname": "csat_rating",
+   "fieldtype": "Int",
+   "label": "CSAT Rating"
+  },
+  {
+   "fieldname": "csat_feedback",
+   "fieldtype": "Small Text",
+   "label": "CSAT Feedback"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-07 05:15:00.000000",
+ "modified_by": "Administrator",
+ "module": "Nudg",
+ "name": "Nudg Conversation",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp Manager",
+   "write": 1
+  },
+  {
+   "create": 1,
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp User",
+   "write": 1
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

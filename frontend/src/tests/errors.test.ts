@@ -1,21 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import { formatErrorMessage, userFacingError } from '@/utils/errors'
+import { errorText, formatErrorMessage } from '@/utils/errors'
 
 describe('formatErrorMessage', () => {
-  it('turns a Meta OAuth code 190 into a clean minimal error', () => {
+  it('extracts Meta error message from a JSON payload', () => {
     expect(
       formatErrorMessage(
         '{"error":{"message":"Authentication Error","code":190,"type":"OAuthException","fbtrace_id":"x"}}',
       ),
-    ).toBe('Error sending')
+    ).toBe('Authentication Error')
   })
 
-  it('turns 24h window closed error into clean message', () => {
+  it('extracts Meta error message for 24h window closed error', () => {
     expect(
       formatErrorMessage(
         '{"error":{"message":"Re-engagement message","code":131047}}',
       ),
-    ).toBe('Template required')
+    ).toBe('Re-engagement message')
+  })
+
+  it('prefers error_user_msg and combines message with details', () => {
+    expect(
+      formatErrorMessage(
+        'Failed to send: {"error":{"message":"Invalid parameter","error_data":{"details":"Missing currency"}}}',
+      ),
+    ).toBe('Failed to send: Invalid parameter: Missing currency')
   })
 
   it('leaves short plain text alone', () => {
@@ -23,28 +31,27 @@ describe('formatErrorMessage', () => {
   })
 })
 
-describe('userFacingError', () => {
-  it('hides a raw Graph API dump', () => {
+describe('errorText', () => {
+  it('strips tracebacks and redacts Meta access tokens', () => {
     expect(
-      userFacingError(
-        "Unsupported post request. Object with ID '2436551013419081' does not exist. https://developers.facebook.com/docs/graph-api",
-        'WhatsApp could not finish setup. Try connecting again.',
+      errorText(
+        'Traceback (most recent call last):\n  File "app.py", line 1\nfrappe.exceptions.ValidationError: Bad token EAA12345secret',
       ),
-    ).toBe('WhatsApp could not finish setup. Try connecting again.')
+    ).toBe('Bad token EAA[REDACTED]')
   })
 
-  it('hides an OAuth JSON dump inside a log line', () => {
+  it('extracts Frappe server messages and formats embedded Meta JSON', () => {
     expect(
-      userFacingError(
-        'Failed to send message: {"error":{"message":"Invalid OAuth access token","code":190}}',
-        'Something went wrong.',
-      ),
-    ).toBe('Something went wrong.')
+      errorText({
+        messages: ['Failed to send message: {"error":{"message":"Invalid OAuth access token","code":190}}'],
+      }),
+    ).toBe('Failed to send message: Invalid OAuth access token')
   })
 
-  it('keeps a short Frappe message', () => {
-    expect(userFacingError('Save the Meta App ID, configuration ID, and app secret before connecting.')).toBe(
+  it('keeps a short Frappe message and uses fallback when empty', () => {
+    expect(errorText('Save the Meta App ID, configuration ID, and app secret before connecting.')).toBe(
       'Save the Meta App ID, configuration ID, and app secret before connecting.',
     )
+    expect(errorText(null, 'Fallback message')).toBe('Fallback message')
   })
 })

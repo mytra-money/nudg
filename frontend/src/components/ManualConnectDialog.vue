@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { Button, call, Dialog, FormControl, Password, toast } from 'frappe-ui'
-import { userFacingError } from '@/utils/errors'
+import { errorText } from '@/utils/errors'
 
 const open = defineModel<boolean>({ default: false })
 const emit = defineEmits<{ connected: [] }>()
@@ -40,7 +40,7 @@ async function save() {
     open.value = false
     emit('connected')
   } catch (err) {
-    toast.error(userFacingError(err, 'Could not connect this number.'))
+    toast.error(errorText(err, 'Could not connect this number.'))
   } finally {
     saving.value = false
   }

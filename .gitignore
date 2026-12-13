@@ -34,4 +34,6 @@ coverage/
 *.log
 
 .gemini/
+.cursor/
 nudg/public/node_modules
+AGENTS.md

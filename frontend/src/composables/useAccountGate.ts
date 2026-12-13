@@ -1,5 +1,11 @@
 import { computed, type Ref } from 'vue'
-import { accountArg as toAccountArg, chooseAccount, labelForAccount } from '@/utils/accountSelection'
+import {
+  accountArg as toAccountArg,
+  accountSelectOptions,
+  defaultWriteAccount,
+  initialCreateAccount,
+  labelForAccount,
+} from '@/utils/accountSelection'
 import { useDesk } from '@/stores/desk'
 import { isManager } from '@/stores/session'
 
@@ -14,6 +20,7 @@ export function useAccountGate(options?: {
   const desk = useDesk()
 
   const accounts = computed(() => desk.inbox.value?.accounts || [])
+  const accountOptions = computed(() => accountSelectOptions(accounts.value))
   const hasAccount = computed(() => accounts.value.length > 0)
   const selectedAccount = computed(() => toAccountArg(desk.account.value) || '')
   const selectedAccountLabel = computed(() => labelForAccount(accounts.value, selectedAccount.value))
@@ -26,7 +33,14 @@ export function useAccountGate(options?: {
 
   /** Prefer desk.account when it is a real linked number; else default / first account. */
   function pickAccount(): string {
-    return chooseAccount(accounts.value, desk.account.value || null)
+    const selected = selectedAccount.value
+    if (selected) return accounts.value.some((row) => row.name === selected) ? selected : ''
+    return defaultWriteAccount(accounts.value)
+  }
+
+  /** Chatwoot-style create initializer: requires explicit pick when All Accounts + 2+ numbers. */
+  function pickCreateAccount(): string {
+    return initialCreateAccount(accounts.value, desk.account.value || null)
   }
 
   function syncAccount() {
@@ -38,11 +52,13 @@ export function useAccountGate(options?: {
   return {
     desk,
     accounts,
+    accountOptions,
     hasAccount,
     selectedAccount,
     selectedAccountLabel,
     accountGateDescription,
     pickAccount,
+    pickCreateAccount,
     syncAccount,
     isManager,
   }

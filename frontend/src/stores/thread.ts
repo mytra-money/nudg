@@ -1,7 +1,8 @@
 import { computed, ref, watch } from 'vue'
 import { defineStore } from 'pinia'
-import { call, createResource, toast } from 'frappe-ui'
-import { contentKind, errorText, serviceWindow } from '@/utils/format'
+import { call, toast } from 'frappe-ui'
+import { contentKind, serviceWindow } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import {
   rememberSampleMessage,
   sampleInbox,
@@ -13,7 +14,6 @@ import { eventTargets, mergeLiveThread, type InboxLiveEvent } from '@/stores/inb
 import { isLiveSession } from '@/stores/session'
 import { playSound } from '@/stores/sounds'
 import { getSocket } from '@/socket'
-import { deskCacheKey, threadAccountAllowed } from '@/utils/deskCache'
 import type { ChatMessage, ConversationNote, Template, Thread } from '@/types'
 
 export const useThreadStore = defineStore('nudg-thread', () => {
@@ -22,34 +22,23 @@ export const useThreadStore = defineStore('nudg-thread', () => {
   let typingTimer: ReturnType<typeof setTimeout> | undefined
   let typingSentFor: string | null = null
 
-  const threadResource = createResource<Thread | null>({
-    url: 'nudg.api.get_thread',
-    cache: deskCacheKey('thread'),
-    initialData: null,
-    auto: false,
-  })
+  const inbox = useInboxStore()
+  const data = ref<Thread | null>(null)
+  const threadLoading = ref(false)
+  let selection = 0
+  let threadRequest = 0
 
-  const thread = computed({
-    get: () => threadResource.data,
-    set: (value) => {
-      threadResource.setData(value)
-    },
+  const thread = computed(() => {
+    const current = data.value
+    if (!current || current.profile.name !== profile.value) return null
+    return inbox.accountInScope(current.profile.whatsapp_account) && !inbox.error ? current : null
   })
-
-  const threadLoading = computed(() => threadResource.loading)
   const windowState = computed(() => (thread.value ? serviceWindow(thread.value.messages) : null))
 
-  // IndexedDB can restore the previous login's thread after this store is created.
-  // Drop it once the inbox shows that WhatsApp account is not this user's.
-  watch(
-    () => [useInboxStore().inbox?.accounts, threadResource.data?.profile?.whatsapp_account] as const,
-    ([accounts, account]) => {
-      if (!accounts || !threadResource.data) return
-      if (threadAccountAllowed(account, accounts)) return
-      profile.value = null
-      threadResource.setData(null)
-    },
-  )
+  watch(() => inbox.account, () => { void openProfile(null) }, { flush: 'sync' })
+  watch(() => [inbox.inbox?.accounts, inbox.error] as const, () => {
+    if (inbox.error || (data.value && !thread.value)) void openProfile(null)
+  })
 
   function announcePresence(
     conversationId: string | null,
@@ -77,16 +66,16 @@ export const useThreadStore = defineStore('nudg-thread', () => {
   }
 
   function setThreadNotes(notes: ConversationNote[]) {
-    const current = threadResource.data
+    const current = thread.value
     if (!current) return
-    threadResource.setData({ ...current, notes })
+    data.value = { ...current, notes }
   }
 
   function recomputeSample(name: string) {
     const inbox = useInboxStore()
     const next = sampleThread(name)
     if (!next || !inbox.inbox) return
-    threadResource.setData(next)
+    data.value = next
     inbox.inboxResource.setData({
       ...sampleInbox(),
       conversations: sampleInbox().conversations,
@@ -96,45 +85,65 @@ export const useThreadStore = defineStore('nudg-thread', () => {
   function applyLive(event: InboxLiveEvent) {
     const open = profile.value
     if (!eventTargets(open, event) || !open) return
-    const current = threadResource.data
+    const current = thread.value
     if (!current || current.profile.name !== open) {
       void syncOpen()
       return
     }
     const next = mergeLiveThread(current, open, event)
-    if (next !== current) threadResource.setData(next)
+    if (next !== current) data.value = next
     const arrived = event.message?.name || event.conversation?.preview?.name
     if (arrived && !next.messages.some((row) => row.name === arrived)) void syncOpen()
+    const hasUnreadIncoming =
+      event.message?.direction === 'Incoming' || Number(event.conversation?.unread_count || 0) > 0
+    if (hasUnreadIncoming && isLiveSession()) {
+      inbox.markRead(open)
+      void call('nudg.api.mark_conversation_read', { profile: open }).catch(() => undefined)
+    }
   }
 
   async function loadOlder() {
     const name = profile.value
-    const current = threadResource.data
+    const current = thread.value
     if (!name || !current?.has_older || !isLiveSession()) return
     const oldest = current.messages[0]?.creation
     if (!oldest) return
+    const opened = selection
     const page = await call<Thread>('nudg.api.get_thread', {
       profile: name,
+      account: inbox.accountArg(),
       before_creation: oldest,
       limit: 40,
     })
-    const seen = new Set(current.messages.map((row) => row.name))
-    const older = (page?.messages || []).filter((row) => row.name && !seen.has(row.name))
-    threadResource.setData({
-      ...current,
-      messages: [...older, ...current.messages],
-      has_older: Boolean(page?.has_older),
-    })
+    const latest = thread.value
+    if (opened !== selection || !latest || latest.messages[0]?.creation !== oldest) return
+    if (page.profile.name !== name || !inbox.accountInScope(page.profile.whatsapp_account)) return
+    const seen = new Set(latest.messages.map((row) => row.name))
+    const older = page.messages.filter((row) => row.name && !seen.has(row.name))
+    data.value = { ...latest, messages: [...older, ...latest.messages], has_older: page.has_older }
   }
 
   /** Replace the open thread from the server without clearing what is already on screen. */
   async function syncOpen() {
     const name = profile.value
     if (!name || !isLiveSession()) return
+    const request = ++threadRequest
     try {
-      await threadResource.fetch({ profile: name })
-    } catch {
-      // Keep the messages already rendered.
+      const result = await call<Thread>('nudg.api.get_thread', { profile: name, account: inbox.accountArg() })
+      if (request !== threadRequest) return
+      if (result.profile.name !== name || !inbox.accountInScope(result.profile.whatsapp_account)) {
+        void openProfile(null)
+        return
+      }
+      data.value = result
+      inbox.markRead(name)
+    } catch (caught) {
+      if (request !== threadRequest) return
+      const wasLoading = threadLoading.value
+      void openProfile(null)
+      if (wasLoading) toast.error(errorText(caught))
+    } finally {
+      if (request === threadRequest) threadLoading.value = false
     }
   }
 
@@ -145,22 +154,22 @@ export const useThreadStore = defineStore('nudg-thread', () => {
   }
 
   async function openProfile(name: string | null) {
+    selection++
+    threadRequest++
     const previous = profile.value
     if (previous && previous !== name) announcePresence(previous, 'leave')
     profile.value = name
-    threadResource.setData(null)
+    data.value = null
+    threadLoading.value = false
     if (!name) return
+    inbox.markRead(name)
     if (!isLiveSession()) {
-      threadResource.setData(sampleThread(name))
+      data.value = sampleThread(name)
       return
     }
-    announcePresence(name, 'viewing')
-    try {
-      await threadResource.fetch({ profile: name })
-      useInboxStore().markRead(name)
-    } catch (caught) {
-      toast.error(errorText(caught))
-    }
+    threadLoading.value = true
+    await syncOpen()
+    if (profile.value === name && thread.value) announcePresence(name, 'viewing')
   }
 
   function quoted(name?: string) {
@@ -201,6 +210,7 @@ export const useThreadStore = defineStore('nudg-thread', () => {
       const reference = thread.value.references[0]
       const result = await call('whatsapp.whatsapp.api.messages.send_message', {
         to: profile.value,
+        account: thread.value.profile.whatsapp_account,
         message: text,
         reply_to: replyTo,
         reference_doctype: reference?.doctype,
@@ -255,6 +265,7 @@ export const useThreadStore = defineStore('nudg-thread', () => {
       const reference = thread.value.references[0]
       const result = await call('whatsapp.whatsapp.api.messages.send_message', {
         to: profile.value,
+        account: thread.value.profile.whatsapp_account,
         message: caption,
         attach: file.file_url,
         content_type: contentKind(mime),
@@ -274,10 +285,11 @@ export const useThreadStore = defineStore('nudg-thread', () => {
   }
 
   async function sendTemplate(template: Template) {
-    if (!profile.value || !thread.value) return
+    if (!profile.value || !thread.value ||
+        template.whatsapp_account !== thread.value.profile.whatsapp_account) return false
     if (template.status !== 'Approved') {
       toast.error('Meta has not approved this template yet.')
-      return
+      return false
     }
     if (!isLiveSession()) {
       const source = sampleTemplates.find((row) => row.name === template.name) || template
@@ -298,7 +310,7 @@ export const useThreadStore = defineStore('nudg-thread', () => {
       rememberSampleMessage(profile.value, row)
       recomputeSample(profile.value)
       toast.success('Template queued in the sample thread')
-      return
+      return true
     }
     sending.value = true
     try {
@@ -306,14 +318,17 @@ export const useThreadStore = defineStore('nudg-thread', () => {
       await call('whatsapp.whatsapp.api.messages.send_template', {
         template: template.name,
         to: profile.value,
+        account: thread.value.profile.whatsapp_account,
         reference_doctype: reference?.doctype,
         reference_docname: reference?.docname,
       })
       playSound('send')
       await confirmIfOffline()
       toast.success('Template sent')
+      return true
     } catch (caught) {
       toast.error(errorText(caught))
+      return false
     } finally {
       sending.value = false
     }
@@ -325,7 +340,7 @@ export const useThreadStore = defineStore('nudg-thread', () => {
       const target = thread.value.messages.find((message) => message.name === messageName)
       if (!target) return null
       target.reactions = [{ emoji, direction: 'Outgoing' }]
-      threadResource.setData({ ...thread.value, messages: [...thread.value.messages] })
+      data.value = { ...thread.value, messages: [...thread.value.messages] }
       return messageName
     }
     try {
@@ -362,7 +377,6 @@ export const useThreadStore = defineStore('nudg-thread', () => {
     threadLoading,
     sending,
     windowState,
-    threadResource,
     openProfile,
     applyLive,
     syncOpen,

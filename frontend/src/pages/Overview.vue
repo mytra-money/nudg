@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, watch } from 'vue'
-import { Avatar, Badge, Button } from 'frappe-ui'
+import { Avatar, Badge, Button, ItemListRow } from 'frappe-ui'
 import { NumberCard } from 'frappe-ui/charts'
 import DeskCard from '@/components/desk/DeskCard.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import LoadingState from '@/components/LoadingState.vue'
 import { isManager, useDesk } from '@/stores/desk'
+import { capabilities, channelsCount, selectedChannels, workspaceChannels } from '@/stores/channels'
 import { formatRemaining, formatTime, initials, previewText } from '@/utils/format'
-import { userFacingError } from '@/utils/errors'
+import { errorText } from '@/utils/errors'
 import { useIntegrationStatus } from '@/utils/integration'
 import { router } from '@/router'
 
@@ -29,6 +30,16 @@ watch(
   },
 )
 
+const setupVisible = computed(() => live.value && (
+  !capabilities.value.whatsapp || (isManager.value && Boolean(
+    selectedChannels.value?.some((channel) => !capabilities.value[channel]),
+  ))
+))
+const companyCreated = Boolean(window.companies?.length)
+const setupSteps = computed(() => [
+  { id: 'whatsapp' as const, label: 'Connect WhatsApp', to: '/integrations?tab=whatsapp' },
+  { id: 'web_widget' as const, label: 'Set up Website Live Chat', to: '/integrations?tab=widget' },
+].filter((step) => !selectedChannels.value?.length || selectedChannels.value.includes(step.id)))
 function accountCount(value: number | null) {
   return value === null ? 'Not reported' : String(value)
 }
@@ -102,6 +113,16 @@ const defaultAccountName = computed(
 )
 const channelConnected = computed(() => activeAccountsCount.value > 0)
 
+const channelStatus = computed(() => {
+  if (error.value) return { label: 'Connection issue', theme: 'red' as const }
+  if (capabilities.value.whatsapp && capabilities.value.web_widget) {
+    return { label: 'WhatsApp and website chat active', theme: 'green' as const }
+  }
+  if (capabilities.value.whatsapp) return { label: 'WhatsApp active', theme: 'green' as const }
+  if (capabilities.value.web_widget) return { label: 'Website chat active', theme: 'green' as const }
+  return { label: 'No active messaging channel', theme: 'amber' as const }
+})
+
 const priorityQueue = computed(() => {
   if (needsReplyList.value.length > 0) {
     return needsReplyList.value.slice(0, 4)
@@ -118,47 +139,11 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
       <!-- Status / actions only — AppShell owns the page title -->
       <header class="flex flex-col gap-3 border-b border-outline-gray-2 pb-5 sm:flex-row sm:items-center sm:justify-between">
         <p class="text-sm text-ink-gray-6">
-          Real-time conversation SLAs, 24-hour service windows, and WhatsApp Business infrastructure.
+          Real-time customer conversations, team SLAs, and connected support channels.
         </p>
 
         <div class="flex flex-wrap items-center gap-2.5">
-          <!-- Live / Demo Indicator -->
-          <div
-            class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-xs"
-            :class="
-              error
-                ? 'border-red-200 bg-red-50 text-red-700'
-                : status?.whatsapp_installed
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : !live
-                    ? 'border-teal-200 bg-teal-50 text-ink-green-7'
-                    : 'border-amber-200 bg-amber-50 text-amber-800'
-            "
-          >
-            <span
-              class="size-2 rounded-full"
-              :class="
-                error
-                  ? 'bg-red-500'
-                  : status?.whatsapp_installed
-                    ? 'animate-pulse bg-emerald-500'
-                    : !live
-                      ? 'bg-wa-mid'
-                      : 'bg-amber-500'
-              "
-            />
-            <span>
-              {{
-                error
-                  ? 'Connection Issue'
-                  : status?.whatsapp_installed
-                    ? 'Cloud API Active'
-                    : !live
-                      ? 'Demo Preview Mode'
-                      : 'Setup Required'
-              }}
-            </span>
-          </div>
+          <Badge v-if="live" :label="channelStatus.label" :theme="channelStatus.theme" />
 
           <Button
             v-if="live"
@@ -175,7 +160,44 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
       </header>
 
       <!-- Error State (when status load fails in live mode) -->
-      <div v-if="error" class="mt-8">
+      <div v-if="setupVisible && !error" class="mt-6 grid gap-4 lg:grid-cols-2">
+        <DeskCard
+          :title="isManager ? 'Getting started' : 'Your workspace'"
+          :description="isManager ? 'Connect and test the channels your customers use.' : 'Open the Inbox to work on your assigned channels.'"
+        >
+          <p v-if="!isManager && !workspaceChannels.length" class="text-sm text-ink-gray-6">Ask your manager to assign you a channel.</p>
+          <div v-if="isManager" class="space-y-3">
+            <div class="divide-y divide-outline-gray-1">
+              <ItemListRow v-if="companyCreated">
+                Create company
+                <template #suffix><Badge label="Done" theme="green" size="sm" /></template>
+              </ItemListRow>
+              <ItemListRow v-for="step in setupSteps" :key="step.id">
+                {{ step.label }}
+                <template #suffix>
+                  <Badge v-if="capabilities[step.id]" label="Added" size="sm" />
+                  <Button v-else :route="step.to" size="sm" variant="subtle" label="Set up" :aria-label="step.label" />
+                </template>
+              </ItemListRow>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <Button route="/get-started" variant="solid" theme="green" label="Continue setup" />
+              <Button v-if="workspaceChannels.length" route="/conversations" variant="outline" label="Open Inbox" />
+            </div>
+            <p v-if="!capabilities.whatsapp" class="text-sm text-ink-gray-6">
+              Connect WhatsApp to unlock templates, campaigns, catalogs, and automation.
+            </p>
+          </div>
+        </DeskCard>
+        <DeskCard title="Your channels">
+          <p v-if="!workspaceChannels.length" class="text-sm text-ink-gray-6">No channels yet.</p>
+          <div v-for="channel in workspaceChannels" :key="`${channel.channel_type}:${channel.id}`" class="flex flex-wrap items-center justify-between gap-2 border-b border-outline-gray-1 py-2 last:border-0">
+            <span class="text-sm">{{ channel.label }}</span>
+            <Badge :label="channel.channel_type === 'web_widget' ? 'Website Live Chat' : 'WhatsApp Business'" />
+          </div>
+        </DeskCard>
+      </div>
+      <div v-else-if="error" class="mt-8">
         <ErrorState
           title="Could not load integration status"
           :message="error"
@@ -189,16 +211,16 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
         <!-- Interactive Preview Mode Callout Banner -->
         <div
           v-if="!live"
-          class="flex flex-col gap-3 rounded-xl border border-teal-200/80 bg-teal-50/60 p-4 text-xs text-ink-green-7 sm:flex-row sm:items-center sm:justify-between"
+          class="flex flex-col gap-3 rounded-xl border border-outline-green-3/80 bg-surface-green-1/60 p-4 text-xs text-ink-green-7 sm:flex-row sm:items-center sm:justify-between"
         >
           <div class="flex items-center gap-3">
             <div class="grid size-8 shrink-0 place-items-center rounded-lg bg-surface-green-7 text-ink-base shadow-xs">
               <span class="lucide-sparkles size-4" aria-hidden="true" />
             </div>
             <div>
-              <p class="font-semibold text-ink-gray-9">Demo Environment Active</p>
+              <p class="font-semibold text-ink-gray-9">Sample workspace</p>
               <p class="text-ink-gray-6">
-                You are currently previewing Nudg with simulated WhatsApp data. Conversations, templates, and logs can be tested interactively.
+                Explore conversations, templates, and logs with sample data.
               </p>
             </div>
           </div>
@@ -207,7 +229,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
             class="inline-flex shrink-0 items-center gap-1.5 font-semibold text-ink-green-7 hover:underline"
             @click.prevent="navigateTo('/conversations')"
           >
-            Explore Inbox threads <span class="lucide-arrow-right size-3.5" aria-hidden="true" />
+            Explore inbox <span class="lucide-arrow-right size-3.5" aria-hidden="true" />
           </a>
         </div>
 
@@ -223,37 +245,43 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
               <NumberCard
                 title="Needs reply"
                 :value="needsReplyCount"
-                :color="needsReplyCount > 0 ? '#B91C1C' : '#047857'"
+                :color="needsReplyCount > 0 ? 'var(--ink-red-7)' : 'var(--ink-green-7)'"
                 :delta-caption="needsReplyCount > 0 ? 'pending response' : 'all caught up'"
               />
             </a>
             <a
-              href="/conversations?tab=window_open"
+              v-if="capabilities.whatsapp || !live"
+              href="/conversations?channel=whatsapp&tab=window_open"
               class="block min-w-0"
-              @click.prevent="navigateTo('/conversations?tab=window_open')"
+              @click.prevent="navigateTo('/conversations?channel=whatsapp&tab=window_open')"
             >
               <NumberCard
                 title="Open 24h windows"
                 :value="openWindowsCount"
-                color="#047857"
+                color="var(--ink-green-7)"
                 :delta-caption="openWindowsCount > 0 ? 'free-form eligible' : 'template only'"
               />
             </a>
-            <a href="/template-studio" class="block min-w-0" @click.prevent="navigateTo('/template-studio')">
+            <a
+              v-if="capabilities.whatsapp || !live"
+              href="/template-studio"
+              class="block min-w-0"
+              @click.prevent="navigateTo('/template-studio')"
+            >
               <NumberCard
                 title="Templates"
                 :value="approvedTemplatesCount"
                 :target="templates.length"
-                color="#0369A1"
+                color="var(--ink-blue-7)"
                 delta-caption="approved for send"
               />
             </a>
             <a :href="channelPath()" class="block min-w-0" @click.prevent="navigateTo(channelPath())">
               <NumberCard
-                title="WABA channels"
-                :value="activeAccountsCount"
-                :color="channelConnected ? '#047857' : '#B45309'"
-                :delta-caption="selectedAccountRow ? shownAccountName : `Default: ${defaultAccountName}`"
+                title="Connected channels"
+                :value="live ? channelsCount : activeAccountsCount"
+                :color="(live ? channelsCount > 0 : channelConnected) ? 'var(--ink-green-7)' : 'var(--ink-amber-7)'"
+                :delta-caption="capabilities.whatsapp ? (selectedAccountRow ? shownAccountName : `Default: ${defaultAccountName}`) : 'Active support channels'"
               />
             </a>
           </div>
@@ -274,7 +302,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
               @click.prevent="navigateTo('/conversations')"
             >
               <div class="flex items-start gap-3">
-                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-teal-50 text-ink-green-7">
+                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-green-1 text-ink-green-7">
                   <span class="lucide-inbox size-5" aria-hidden="true" />
                 </div>
                 <div class="min-w-0">
@@ -285,6 +313,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
             </DeskCard>
 
             <DeskCard
+              v-if="capabilities.whatsapp || !live"
               as="a"
               href="/marketing"
               interactive
@@ -292,17 +321,18 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
               @click.prevent="navigateTo('/marketing')"
             >
               <div class="flex items-start gap-3">
-                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-emerald-50 text-emerald-700">
+                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-green-1 text-ink-green-8">
                   <span class="lucide-megaphone size-5" aria-hidden="true" />
                 </div>
                 <div class="min-w-0">
                   <p class="text-sm font-semibold text-ink-gray-9">Marketing & Broadcasts</p>
-                  <p class="mt-0.5 text-xs text-ink-gray-6">Launch outbound WhatsApp campaigns to customer groups.</p>
+                  <p class="mt-0.5 text-xs text-ink-gray-6">Launch outbound campaigns to customer groups.</p>
                 </div>
               </div>
             </DeskCard>
 
             <DeskCard
+              v-if="capabilities.whatsapp || !live"
               as="a"
               href="/catalogs"
               interactive
@@ -315,12 +345,13 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
                 </div>
                 <div class="min-w-0">
                   <p class="text-sm font-semibold text-ink-gray-9">Catalogs</p>
-                  <p class="mt-0.5 text-xs text-ink-gray-6">Products, prices, and the Meta catalog id for this number.</p>
+                  <p class="mt-0.5 text-xs text-ink-gray-6">Products, prices, and synced commerce catalogs.</p>
                 </div>
               </div>
             </DeskCard>
 
             <DeskCard
+              v-if="capabilities.whatsapp || !live"
               as="a"
               href="/template-studio"
               interactive
@@ -339,6 +370,44 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
             </DeskCard>
 
             <DeskCard
+              v-if="!capabilities.whatsapp && live"
+              as="a"
+              href="/analytics"
+              interactive
+              class="!p-4"
+              @click.prevent="navigateTo('/analytics')"
+            >
+              <div class="flex items-start gap-3">
+                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-sky-50 text-sky-700">
+                  <span class="lucide-chart-column size-5" aria-hidden="true" />
+                </div>
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold text-ink-gray-9">Analytics</p>
+                  <p class="mt-0.5 text-xs text-ink-gray-6">Track response times, conversation volume, and team SLAs.</p>
+                </div>
+              </div>
+            </DeskCard>
+
+            <DeskCard
+              v-if="!capabilities.whatsapp && live"
+              as="a"
+              href="/integrations?tab=addons"
+              interactive
+              class="!p-4"
+              @click.prevent="navigateTo('/integrations?tab=addons')"
+            >
+              <div class="flex items-start gap-3">
+                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-green-1 text-ink-green-8">
+                  <span class="lucide-globe size-5" aria-hidden="true" />
+                </div>
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold text-ink-gray-9">Channel add-ons</p>
+                  <p class="mt-0.5 text-xs text-ink-gray-6">Sync conversations with external Frappe &amp; ERPNext sites.</p>
+                </div>
+              </div>
+            </DeskCard>
+
+            <DeskCard
               as="a"
               :href="channelPath()"
               interactive
@@ -346,12 +415,12 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
               @click.prevent="navigateTo(channelPath())"
             >
               <div class="flex items-start gap-3">
-                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-amber-50 text-amber-700">
+                <div class="grid size-9 shrink-0 place-items-center rounded-lg bg-surface-amber-1 text-ink-amber-8">
                   <span class="lucide-plug size-5" aria-hidden="true" />
                 </div>
                 <div class="min-w-0">
-                  <p class="text-sm font-semibold text-ink-gray-9">Integrations & WABA</p>
-                  <p class="mt-0.5 text-xs text-ink-gray-6">Configure WhatsApp Cloud API tokens, webhooks, and ERPNext.</p>
+                  <p class="text-sm font-semibold text-ink-gray-9">Integrations & Channels</p>
+                  <p class="mt-0.5 text-xs text-ink-gray-6">Configure Website Widget, WhatsApp numbers, and webhooks.</p>
                 </div>
               </div>
             </DeskCard>
@@ -428,7 +497,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
           </div>
 
           <div v-else class="py-8 text-center">
-            <div class="mx-auto grid size-10 place-items-center rounded-full bg-emerald-50 text-emerald-600">
+            <div class="mx-auto grid size-10 place-items-center rounded-full bg-surface-green-1 text-ink-green-7">
               <span class="lucide-check-circle-2 size-5" aria-hidden="true" />
             </div>
             <p class="mt-2 text-sm font-medium text-ink-gray-9">All customer messages are handled!</p>
@@ -444,9 +513,9 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
           >
             <template #actions>
               <a
-                href="/integrations/logs"
+                href="/logs"
                 class="inline-flex items-center gap-1 text-xs font-semibold text-ink-green-7 hover:underline"
-                @click.prevent="navigateTo('/integrations/logs')"
+                @click.prevent="navigateTo('/logs')"
               >
                 Audit logs &rarr;
               </a>
@@ -465,9 +534,9 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
                       class="inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium"
                       :class="
                         log.level === 'Error'
-                          ? 'bg-red-100 text-red-700'
+                          ? 'bg-surface-red-2 text-ink-red-8'
                           : log.level === 'Warning'
-                            ? 'bg-amber-100 text-amber-700'
+                            ? 'bg-surface-amber-2 text-ink-amber-8'
                             : 'bg-gray-100 text-gray-700'
                       "
                     >
@@ -478,7 +547,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
                     </span>
                   </div>
                   <p class="mt-1 truncate text-xs text-ink-gray-6">
-                    {{ userFacingError(log.message, log.level === 'Error' ? 'Something went wrong.' : 'Activity recorded.') }}
+                    {{ errorText(log.message, log.level === 'Error' ? 'Something went wrong.' : 'Activity recorded.') }}
                   </p>
                 </div>
                 <span class="shrink-0 text-[11px] text-ink-gray-5">
@@ -495,21 +564,25 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
             <template #header>
               <h4 class="flex items-center gap-1.5 font-semibold text-ink-green-7">
                 <span class="lucide-shield-check size-4" aria-hidden="true" />
-                WhatsApp SLA & Policy Rules
+                Support &amp; Channel Guidelines
               </h4>
             </template>
             <ul class="flex min-h-0 flex-1 flex-col gap-3 leading-relaxed">
               <li class="flex flex-1 items-center gap-2.5 rounded-lg bg-surface-base/80 px-3.5 py-3">
                 <span class="font-bold text-ink-green-7">•</span>
-                <span><strong>24-Hour Rule:</strong> Free-form messages can only be sent within 24 hours of the customer's last incoming message.</span>
+                <span><strong>Unified Inbox:</strong> Manage live customer conversations, assignments, and internal notes from one queue across all connected channels.</span>
+              </li>
+              <li v-if="capabilities.whatsapp || !live" class="flex flex-1 items-center gap-2.5 rounded-lg bg-surface-base/80 px-3.5 py-3">
+                <span class="font-bold text-ink-green-7">•</span>
+                <span><strong>24-Hour WhatsApp Rule:</strong> Free-form WhatsApp replies are allowed within 24 hours of the customer's last message; use approved templates after.</span>
+              </li>
+              <li v-if="capabilities.web_widget" class="flex flex-1 items-center gap-2.5 rounded-lg bg-surface-base/80 px-3.5 py-3">
+                <span class="font-bold text-ink-green-7">•</span>
+                <span><strong>Website Widget:</strong> Visitors can start live chats anytime directly from your embedded site widget with real-time agent updates.</span>
               </li>
               <li class="flex flex-1 items-center gap-2.5 rounded-lg bg-surface-base/80 px-3.5 py-3">
                 <span class="font-bold text-ink-green-7">•</span>
-                <span><strong>Templates Required:</strong> To initiate conversations or reply after 24h, you must use an approved WhatsApp Template.</span>
-              </li>
-              <li class="flex flex-1 items-center gap-2.5 rounded-lg bg-surface-base/80 px-3.5 py-3">
-                <span class="font-bold text-ink-green-7">•</span>
-                <span><strong>Read Receipts:</strong> Incoming messages automatically update read markers when configured in account settings.</span>
+                <span><strong>Business Hours &amp; Routing:</strong> Configure availability schedules, quick replies, and team permissions in Settings.</span>
               </li>
             </ul>
           </DeskCard>
@@ -518,7 +591,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
             <template #actions>
               <span
                 class="size-2 rounded-full"
-                :class="status?.whatsapp_installed || !live ? 'bg-emerald-500' : 'bg-amber-500'"
+                :class="capabilities.whatsapp || capabilities.web_widget || !live ? 'bg-surface-green-6' : 'bg-surface-amber-6'"
               />
             </template>
 
@@ -528,8 +601,16 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
 
             <dl class="mt-1 flex-1 divide-y divide-outline-gray-1 text-xs">
               <div class="flex items-center justify-between py-2.5">
+                <dt class="text-ink-gray-5">Active Channels</dt>
+                <dd class="font-medium text-ink-gray-8">{{ live ? channelsCount : accountCount(activeAccountsCount) }}</dd>
+              </div>
+              <div v-if="capabilities.web_widget" class="flex items-center justify-between py-2.5">
+                <dt class="text-ink-gray-5">Website Widget</dt>
+                <dd class="font-medium text-ink-green-8">Active</dd>
+              </div>
+              <div v-if="capabilities.whatsapp || !live" class="flex items-center justify-between py-2.5">
                 <dt class="text-ink-gray-5">WhatsApp App</dt>
-                <dd class="font-medium" :class="status?.whatsapp_installed || !live ? 'text-emerald-700' : 'text-amber-700'">
+                <dd class="font-medium" :class="status?.whatsapp_installed || !live ? 'text-ink-green-8' : 'text-ink-amber-8'">
                   {{ status ? (status.whatsapp_installed ? 'Installed' : 'Not installed') : (!live ? 'Simulated' : 'Checking…') }}
                 </dd>
               </div>
@@ -550,10 +631,10 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
               <div class="py-2.5">
                 <dt class="text-ink-gray-5">Missing Dependencies</dt>
                 <dd class="mt-1 font-medium text-ink-gray-8">
-                  <ul v-if="status?.missing_dependencies?.length" class="list-disc space-y-0.5 pl-4 text-red-600">
+                  <ul v-if="status?.missing_dependencies?.length" class="list-disc space-y-0.5 pl-4 text-ink-red-7">
                     <li v-for="item in status.missing_dependencies" :key="item">{{ item }}</li>
                   </ul>
-                  <span v-else class="text-emerald-600">None · All dependencies satisfied</span>
+                  <span v-else class="text-ink-green-7">None · All dependencies satisfied</span>
                 </dd>
               </div>
             </dl>
@@ -584,7 +665,7 @@ const recentLogs = computed(() => logs.value.slice(0, 4))
                 </div>
                 <span
                   class="inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium"
-                  :class="acc.status === 'Active' ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-700'"
+                  :class="acc.status === 'Active' ? 'bg-surface-green-2 text-ink-green-8' : 'bg-gray-100 text-gray-700'"
                 >
                   {{ acc.status }}
                 </span>

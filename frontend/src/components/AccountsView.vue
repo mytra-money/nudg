@@ -6,9 +6,10 @@ import EmbeddedSignup from '@/components/EmbeddedSignup.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ManualConnectDialog from '@/components/ManualConnectDialog.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import { refreshWorkspaceChannels } from '@/stores/channels'
 import { useDesk } from '@/stores/desk'
 import { accounts as sampleAccounts } from '@/mocks/sample'
-import { userFacingError } from '@/utils/errors'
+import { errorText } from '@/utils/errors'
 import type { Account } from '@/types'
 
 const desk = useDesk()
@@ -22,13 +23,13 @@ onMounted(() => {
 })
 
 async function onConnected() {
-  await desk.load()
+  await Promise.all([desk.refresh(), refreshWorkspaceChannels()])
 }
 
 function onManualConnected() {
   showCredentialsModal.value = false
   showConnectModal.value = false
-  void desk.load()
+  void Promise.all([desk.refresh(), refreshWorkspaceChannels()])
 }
 
 const accountsList = computed(() => {
@@ -71,7 +72,7 @@ async function refreshStatus(account: Account) {
     toast.success('Status refreshed')
     await desk.load()
   } catch (err) {
-    toast.error(userFacingError(err, 'Could not refresh Meta status.'))
+    toast.error(errorText(err, 'Could not refresh Meta status.'))
   } finally {
     refreshing.value = null
   }
@@ -82,7 +83,7 @@ async function refreshStatus(account: Account) {
   <div class="h-full overflow-y-auto bg-surface-base px-4 py-6 md:px-8">
     <div class="flex flex-col gap-4 border-b border-outline-gray-2 pb-6 md:flex-row md:items-center md:justify-between">
       <div>
-        <h1 class="text-2xl font-bold tracking-tight text-ink-gray-9">WhatsApp numbers</h1>
+        <h2 class="text-lg font-semibold text-ink-gray-9">WhatsApp numbers</h2>
         <p class="text-sm text-ink-gray-6">Connect a number, then use it from the inbox.</p>
       </div>
       <Button variant="solid" theme="green" label="Connect number" @click="showConnectModal = true"/>
@@ -146,12 +147,7 @@ async function refreshStatus(account: Account) {
     </div>
 
     <Dialog v-model="showConnectModal" title="Connect WhatsApp">
-      <div class="py-1">
-        <p class="text-sm text-ink-gray-7">Choose how to connect this number.</p>
-        <div class="mt-4">
-          <EmbeddedSignup @connected="onConnected" @manual="showCredentialsModal = true" />
-        </div>
-      </div>
+      <EmbeddedSignup @connected="onConnected" @manual="showConnectModal = false; showCredentialsModal = true" />
       <template #actions>
         <div class="flex w-full justify-end">
           <Button variant="subtle" label="Close" @click="showConnectModal = false" />

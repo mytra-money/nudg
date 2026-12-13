@@ -1,0 +1,51 @@
+{
+ "actions": [],
+ "creation": "2026-12-07 12:40:00.000000",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "channel_doctype",
+  "channel_name",
+  "record_action"
+ ],
+ "fields": [
+  {
+   "default": "Nudg Inbox",
+   "fieldname": "channel_doctype",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Channel Type",
+   "options": "WA Account\nNudg Inbox",
+   "reqd": 1
+  },
+  {
+   "fieldname": "channel_name",
+   "fieldtype": "Dynamic Link",
+   "in_list_view": 1,
+   "label": "Channel",
+   "options": "channel_doctype",
+   "reqd": 1
+  },
+  {
+   "fieldname": "record_action",
+   "fieldtype": "Select",
+   "label": "Record Action",
+   "options": "Lead\nIssue\nLead and Issue",
+   "default": "Lead and Issue",
+   "in_list_view": 1
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-12-07 12:40:00.000000",
+ "modified_by": "Administrator",
+ "module": "Nudg",
+ "name": "Nudg External Site Channel",
+ "owner": "Administrator",
+ "permissions": [],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

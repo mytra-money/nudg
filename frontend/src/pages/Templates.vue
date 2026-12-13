@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
-import { Alert, Badge, Button, Dialog, FileUploader, FormControl, Select, TextInput, toast } from 'frappe-ui'
+import { Alert, Badge, Button, Combobox, Dialog, FileUploader, FormControl, Select, TextInput, toast } from 'frappe-ui'
+import AccountSelect from '@/components/AccountSelect.vue'
 import DeskTemplatePreview from '@/components/DeskTemplatePreview.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import DeskSplit from '@/components/desk/DeskSplit.vue'
 import TemplateButtonFields from '@/components/templates/TemplateButtonFields.vue'
-import { errorText, initials } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { displayTitle } from '@/utils/titles'
 import { fillVariables, mediaFileName, resolveSampleValues, variableNames } from '@/utils/templatePreview'
 import {
@@ -32,8 +33,8 @@ const selectedStatus = ref<string>('All')
 const selected = ref<string | null>(null)
 
 const sending = ref<Template | null>(null)
-const recipient = ref('')
-const recipientSearch = ref('')
+const recipient = ref<string | number | null>(null)
+const sendPending = ref(false)
 
 const statuses = ['All', 'Approved', 'Pending', 'Rejected', 'Deleted']
 const theme: Record<string, 'green' | 'amber' | 'red' | 'gray'> = {
@@ -43,12 +44,12 @@ const theme: Record<string, 'green' | 'amber' | 'red' | 'gray'> = {
   Deleted: 'gray',
 }
 
-const { selectedAccount: currentAccount, selectedAccountLabel } = useAccountGate()
+const { selectedAccount: currentAccount, accountOptions, pickCreateAccount } = useAccountGate()
 
-// Templates for the navbar number only (templates without an account are shared).
+// The server scopes templates to the number selected in the account menu.
 const templates = computed(() =>
   (desk.inbox.value?.templates || []).filter(
-    (template) => !currentAccount.value || !template.whatsapp_account || template.whatsapp_account === currentAccount.value,
+    (template) => !currentAccount.value || template.whatsapp_account === currentAccount.value,
   ),
 )
 
@@ -154,37 +155,46 @@ const current = computed(
   () => visible.value.find((template) => template.name === selected.value) || visible.value[0] || null,
 )
 
-const recipients = computed(() =>
-  (desk.inbox.value?.conversations || [])
-    .filter((row) => Boolean(currentAccount.value) && row.profile.whatsapp_account === currentAccount.value)
+const recipients = computed(() => {
+  const account = sending.value?.whatsapp_account
+  if (!account || (currentAccount.value && currentAccount.value !== account)) return []
+  return (desk.inbox.value?.conversations || [])
+    .filter((row) => row.profile.whatsapp_account === account)
     .map((row) => ({
-      label: `${row.profile.profile_name} · ${row.profile.phone_number}`,
+      label: [row.profile.profile_name, row.profile.phone_number].filter(Boolean).join(' · '),
       value: row.profile.name,
-      phone: row.profile.phone_number,
-      name: row.profile.profile_name,
-    })),
-)
-
-const filteredRecipients = computed(() => {
-  if (!recipientSearch.value.trim()) return recipients.value
-  const q = recipientSearch.value.toLowerCase()
-  return recipients.value.filter(
-    (r) => r.label.toLowerCase().includes(q) || r.phone.toLowerCase().includes(q),
-  )
+    }))
 })
+
+const selectedRecipient = computed(() => recipients.value.find((row) => row.value === recipient.value)?.value)
+const sendingAccountLabel = computed(() =>
+  accountOptions.value.find((option) => option.value === sending.value?.whatsapp_account)?.label,
+)
 
 function startSending(template: Template) {
   sending.value = template
-  recipient.value = recipients.value[0]?.value || ''
-  recipientSearch.value = ''
+  recipient.value = null
 }
 
 async function send() {
-  if (!sending.value || !recipient.value) return
-  await desk.openProfile(recipient.value)
-  await desk.sendTemplate(sending.value)
-  sending.value = null
-  toast.success('Template sent to conversation!')
+  const profile = selectedRecipient.value
+  const template = sending.value
+  if (!template || template.status !== 'Approved' || !profile || sendPending.value) return
+
+  sendPending.value = true
+  try {
+    await desk.openProfile(profile)
+    const target = desk.thread.value?.profile
+    if (
+      sending.value !== template ||
+      selectedRecipient.value !== profile ||
+      target?.name !== profile ||
+      target.whatsapp_account !== template.whatsapp_account
+    ) return
+    if (await desk.sendTemplate(template) && sending.value === template) sending.value = null
+  } finally {
+    sendPending.value = false
+  }
 }
 
 function selectTemplate(t: Template) {
@@ -193,6 +203,14 @@ function selectTemplate(t: Template) {
 }
 
 const templateEditorOpen = ref(false)
+watch(currentAccount, () => {
+  selected.value = null
+  sending.value = null
+  recipient.value = null
+  showDetail.value = false
+  templateEditorOpen.value = false
+  templateDeleteOpen.value = false
+}, { flush: 'sync' })
 const templateDeleteOpen = ref(false)
 const templateSaving = ref(false)
 const templateAction = ref<'draft' | 'submit' | 'delete' | null>(null)
@@ -317,7 +335,7 @@ function validateTemplateForm(forMeta: boolean): string | null {
     return 'Label and message are required.'
   }
   if (!templateForm.value.whatsapp_account) {
-    return 'Select a WhatsApp number in the top bar first.'
+    return 'Select a WhatsApp account.'
   }
   const buttons = templateForm.value.buttons.filter((row) => row.button_text.trim())
   if (buttons.length > 3) {
@@ -355,7 +373,7 @@ async function openTemplateEditor(template?: Template) {
     header_type: template?.header_type || 'Text',
     header_media: template?.header_media || '',
     language: template?.language || defaultLanguageCode(),
-    whatsapp_account: currentAccount.value || '',
+    whatsapp_account: template?.whatsapp_account || pickCreateAccount() || '',
     status: template?.status || '',
     whatsapp_template_id: '',
     buttons: (template?.buttons || []).map((row) => ({
@@ -395,7 +413,6 @@ async function openTemplateEditor(template?: Template) {
 }
 
 async function persistTemplate(submitToMeta: boolean) {
-  templateForm.value.whatsapp_account = currentAccount.value
   const issue = validateTemplateForm(submitToMeta)
   if (issue) {
     toast.error(issue)
@@ -536,6 +553,9 @@ function languageLabel(code?: string) {
             <span class="lucide-x size-3" />
           </button>
         </div>
+        <div class="w-40 shrink-0">
+          <AccountSelect inline />
+        </div>
         <Select
           class="w-36 shrink-0 text-xs"
           :model-value="selectedCategory"
@@ -609,9 +629,10 @@ function languageLabel(code?: string) {
           class="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-all hover:bg-surface-gray-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-outline-green-3"
           :class="
             current?.name === template.name
-              ? 'border-l-4 border-l-green-700 bg-teal-50/70 shadow-2xs'
+              ? 'border-l-4 border-l-outline-green-6 bg-surface-green-1'
               : 'border-l-4 border-l-transparent'
           "
+          :aria-pressed="current?.name === template.name"
           @click="selectTemplate(template)"
         >
           <div class="flex items-start justify-between gap-2">
@@ -676,7 +697,7 @@ function languageLabel(code?: string) {
                 </p>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <span v-if="current.status !== 'Approved'" class="text-[11px] font-medium text-amber-800">Waiting on Meta.</span>
+                <span v-if="current.status !== 'Approved'" class="text-[11px] font-medium text-ink-amber-9">Waiting on Meta.</span>
                 <Button
                   v-if="isManager"
                   variant="subtle"
@@ -720,51 +741,28 @@ function languageLabel(code?: string) {
     <Dialog
       :open="Boolean(sending)"
       title="Send WhatsApp Template"
-      size="lg"
+      size="xl"
       @update:open="(open) => !open && (sending = null)"
     >
       <div v-if="sending" class="space-y-4 py-2 text-xs">
-        <div class="rounded-xl border border-teal-200 bg-teal-50 p-3.5 text-ink-green-7 leading-relaxed">
-          <p class="font-bold flex items-center gap-1.5">
-            <span class="lucide-send size-4" /> Initiating Template Message
+        <div class="space-y-1 text-sm text-ink-gray-7">
+          <p>
+            <strong>{{ displayTitle(sending.template_label, sending.template_name) || 'Untitled template' }}</strong>
+            · {{ sending.template_type }}
           </p>
-          <p class="mt-1 text-ink-gray-7">
-            Sending template <strong>{{ displayTitle(sending.template_label, sending.template_name) || 'Untitled template' }}</strong> ({{ sending.template_type }}). Templates can be delivered even when the customer's 24-hour service window is closed.
+          <p v-if="sendingAccountLabel">
+            Sending from <strong>{{ sendingAccountLabel }}</strong>
           </p>
         </div>
-
-        <!-- Recipient Search & Selector (custom list — no frappe-ui picker with avatar + phone rows) -->
-        <div class="space-y-2">
-          <TextInput
-            v-model="recipientSearch"
-            label="Select customer recipient"
-            placeholder="Search customer by name or phone…"
-            class="w-full"
-            required
-          />
-
-          <div class="max-h-48 overflow-y-auto divide-y divide-outline-gray-1 rounded-lg border border-outline-gray-2 bg-surface-base">
-            <button
-              v-for="r in filteredRecipients"
-              :key="r.value"
-              type="button"
-              class="flex w-full items-center justify-between p-2.5 text-left transition-colors hover:bg-surface-gray-1"
-              :class="recipient === r.value ? 'bg-teal-50/70 font-semibold text-ink-green-7' : 'text-ink-gray-8'"
-              @click="recipient = r.value"
-            >
-              <div class="flex min-w-0 items-center gap-2">
-                <span class="grid size-7 shrink-0 place-items-center rounded-full bg-teal-100 text-[10px] font-bold text-ink-green-7">
-                  {{ initials(r.name) }}
-                </span>
-                <div class="min-w-0">
-                  <p class="truncate text-xs">{{ r.name }}</p>
-                  <p class="font-mono text-[11px] text-ink-gray-5">{{ r.phone }}</p>
-                </div>
-              </div>
-              <span v-if="recipient === r.value" class="lucide-check size-4 shrink-0 text-ink-green-7" />
-            </button>
-          </div>
-        </div>
+        <Combobox
+          v-model="recipient"
+          :options="recipients"
+          label="Recipient"
+          placeholder="Search by name or phone"
+          empty-text="No matching contacts in this account"
+          :disabled="sendPending"
+          required
+        />
 
         <!-- Message Preview Bubble in Modal -->
         <div class="rounded-lg border border-outline-gray-2 bg-[#efeae2]/40 p-3">
@@ -776,7 +774,7 @@ function languageLabel(code?: string) {
       <template #actions>
         <div class="flex justify-between w-full">
           <Button label="Cancel" @click="sending = null" />
-          <Button v-if="sending?.status === 'Approved'" variant="solid" theme="green" label="Confirm & Send Template" icon-left="lucide-send" :disabled="!recipient" :loading="desk.sending.value" @click="send"/>
+          <Button v-if="sending?.status === 'Approved'" variant="solid" theme="green" label="Confirm & Send Template" icon-left="lucide-send" :disabled="!selectedRecipient" :loading="sendPending" @click="send" />
         </div>
       </template>
     </Dialog>
@@ -791,22 +789,28 @@ function languageLabel(code?: string) {
         <div class="min-h-0 space-y-3 overflow-y-auto py-1 text-xs pr-1">
           <div
             v-if="editorPendingReview"
-            class="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-amber-900"
+            class="rounded-lg border border-outline-amber-3 bg-surface-amber-1 px-3 py-2 text-ink-amber-10"
           >
             Pending Meta review. Local draft saves are allowed; submitting again is blocked until Meta responds.
           </div>
           <div
             v-else-if="editorOnMeta"
-            class="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-emerald-900"
+            class="rounded-lg border border-outline-green-3 bg-surface-green-1 px-3 py-2 text-ink-green-10"
           >
             This template is already on Meta. Save draft keeps Nudg only; Submit updates Meta.
           </div>
           <p v-else class="text-ink-gray-6">
             Save a local draft first, then submit to Meta when the content is ready for review.
           </p>
-          <p class="text-xs text-ink-gray-5">
-            WhatsApp account: {{ displayTitle(selectedAccountLabel) || 'Select a number in the top bar' }}
-          </p>
+          <FormControl
+            v-model="templateForm.whatsapp_account"
+            type="select"
+            label="WhatsApp account"
+            :options="accountOptions"
+            placeholder="Select WhatsApp account"
+            required
+            :disabled="Boolean(templateForm.name) || Boolean(currentAccount) || accountOptions.length <= 1"
+          />
 
           <FormControl
             v-model="templateForm.template_label"

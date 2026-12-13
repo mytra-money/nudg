@@ -5,10 +5,9 @@ import EmptyState from '@/components/EmptyState.vue'
 import ErrorState from '@/components/ErrorState.vue'
 import LoadingState from '@/components/LoadingState.vue'
 import WhatsAppTemplatePreview from '@/components/templates/WhatsAppTemplatePreview.vue'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { displayTitle } from '@/utils/titles'
 import { accountArg, labelForAccount } from '@/utils/accountSelection'
-import { userFacingError } from '@/utils/errors'
 import { fallbackSample } from '@/utils/templatePreview'
 import { useDesk } from '@/stores/desk'
 import type { Template } from '@/types'
@@ -573,7 +572,7 @@ onMounted(load)
                     class="mt-2"
                     theme="red"
                     title="Couldn't connect to this site"
-                    :description="`${userFacingError(site.last_error, 'This site could not connect.')} Update the API key above and connect again.`"
+                    :description="`${errorText(site.last_error, 'This site could not connect.')} Update the API key above and connect again.`"
                     :primary-action="{ label: 'Refresh status', onClick: () => load() }"
                   />
                 </div>
@@ -629,7 +628,7 @@ onMounted(load)
         <p class="text-ink-gray-7">{{ verifyReason }}</p>
         <ul v-if="verifyChecks.length" class="space-y-2">
           <li v-for="check in verifyChecks" :key="check.name">
-            <div :class="check.ok ? 'font-medium text-ink-green-7' : 'font-medium text-red-600'">{{ check.name }}</div>
+            <div :class="check.ok ? 'font-medium text-ink-green-7' : 'font-medium text-ink-red-7'">{{ check.name }}</div>
             <div class="text-ink-gray-6">{{ check.detail }}</div>
           </li>
         </ul>
@@ -669,8 +668,8 @@ onMounted(load)
             @update:model-value="onDoctypePicked"
           />
         </template>
-        <p v-if="searchError" class="text-xs text-red-600">{{ searchError }}</p>
-        <p v-if="describeError" class="text-xs text-red-600">{{ describeError }}</p>
+        <p v-if="searchError" class="text-xs text-ink-red-7">{{ searchError }}</p>
+        <p v-if="describeError" class="text-xs text-ink-red-7">{{ describeError }}</p>
         <Select
           v-if="!editing"
           v-model="alertForm.event"
@@ -698,7 +697,7 @@ onMounted(load)
           :filterable="false"
           empty-text="No matching template"
         />
-        <p v-if="templateError" class="text-xs text-red-600">{{ templateError }}</p>
+        <p v-if="templateError" class="text-xs text-ink-red-7">{{ templateError }}</p>
         <p v-else-if="!templates.length" class="text-xs text-ink-gray-5">Approve a WhatsApp template for this account before adding an alert.</p>
         <div v-if="alertForm.template" class="space-y-3">
           <Button

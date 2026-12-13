@@ -252,7 +252,9 @@ def create_bulk_from_whatsapp_campaign(wa_campaign, campaign, row) -> str | None
 		phone = _value(person, "mobile_number")
 		if not phone:
 			continue
-		if not recipient_receives_campaign(_value(person, "unsubscribed"), check_recipient_consent(phone_number=phone)):
+		if not recipient_receives_campaign(
+			_value(person, "unsubscribed"), check_recipient_consent(phone_number=phone, account=account)
+		):
 			continue
 		recipients.append(
 			{

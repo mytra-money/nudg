@@ -1,26 +1,32 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
-import { Alert, Avatar, Badge, Button, call, Checkbox, Dialog, dialog, FormControl, ItemListRow, Password, TabButtons, TextInput, toast } from 'frappe-ui'
+import { Alert, Avatar, Badge, Button, call, Checkbox, Dialog, dialog, FormControl, ItemListRow, Password, Select, TabButtons, TextInput, toast } from 'frappe-ui'
 import { NumberCard } from 'frappe-ui/charts'
+import AccountSelect from '@/components/AccountSelect.vue'
 import DeskCard from '@/components/desk/DeskCard.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import EmptyState from '@/components/EmptyState.vue'
-import { errorText } from '@/utils/format'
+import { errorText } from '@/utils/errors'
 import { accountArg, labelForAccount } from '@/utils/accountSelection'
 import { deleteQuickReply, listQuickReplies, saveQuickReply, updateWhatsappAccount } from '@/services/catalogApi'
 import { isManager, useDesk } from '@/stores/desk'
 import { router } from '@/router'
 
+type SettingsTab = 'replies' | 'routing' | 'profile' | 'team'
+
+const props = defineProps<{ tab?: string | (string | null)[] | null }>()
 const desk = useDesk()
 const loading = ref(true)
 const error = ref<string | null>(null)
 const replies = ref<any[]>([])
-const activeTab = ref<'replies' | 'hours' | 'routing' | 'profile' | 'team'>('replies')
+const activeTab = ref<SettingsTab>('replies')
 const searchQuery = ref('')
 const isRefreshing = ref(false)
 const showCreateModal = ref(false)
 const copiedShortcut = ref<string | null>(null)
+let replyRequest = 0
+let teamRequest = 0
 
 // Team & Agents State
 export interface TeamMember {
@@ -98,6 +104,25 @@ const accountEditor = ref<{
   embedded_signup: boolean
 } | null>(null)
 const accountEditorOpen = ref(false)
+const checkingAccountHealth = ref(false)
+const accountDiagnostics = ref<{
+  ready: boolean
+  health: 'ready' | 'warning' | 'error'
+  issues: Array<{
+    step: string
+    severity: 'error' | 'warning'
+    code?: number | null
+    title: string
+    detail: string
+    action: string
+  }>
+  checks: {
+    app_subscribed?: boolean | null
+    phone_status?: string
+    override_callback_uri?: string
+    other_subscribed_apps?: string[]
+  }
+} | null>(null)
 
 // Enriched sample quick replies for demo/preview mode
 const fallbackQuickReplies: any[] = [
@@ -156,8 +181,6 @@ function showToast(message: string, isError = false) {
   }
 }
 
-type SettingsTab = 'replies' | 'hours' | 'routing' | 'profile' | 'team'
-
 const tabOptions = computed(() => {
   const tabs: { value: SettingsTab; label: string; iconLeft: string }[] = [
     { value: 'replies', label: 'Quick Replies', iconLeft: 'lucide-message-square' },
@@ -172,9 +195,18 @@ const tabOptions = computed(() => {
   return tabs
 })
 
-function selectTab(value: string | number) {
-  activeTab.value = value as SettingsTab
-  if (value === 'team') loadTeamMembers()
+watch([() => props.tab, tabOptions], ([tab, options]) => {
+  activeTab.value = options.find((option) => option.value === tab)?.value || 'replies'
+}, { immediate: true })
+
+function selectTab(value: unknown) {
+  const option = tabOptions.value.find((tab) => tab.value === value)
+  if (!option) return
+  activeTab.value = option.value
+  if (router.currentRoute.value.path === '/settings') {
+    const query = { ...router.currentRoute.value.query, tab: option.value === 'replies' ? undefined : option.value }
+    void router.replace({ query })
+  }
 }
 
 function statusTheme(label: string): 'green' | 'red' | 'gray' {
@@ -234,10 +266,33 @@ async function startAccountEdit(account: any) {
     access_token: '',
     embedded_signup: Boolean(Number(source.embedded_signup)),
   }
+  accountDiagnostics.value = null
   accountEditorOpen.value = true
 }
 
+async function checkAccountHealth(retrySubscribe = false) {
+  if (!accountEditor.value || desk.mode.value !== 'live' || checkingAccountHealth.value) return
+  checkingAccountHealth.value = true
+  try {
+    const res = await call<typeof accountDiagnostics.value>('nudg.desk_api.check_whatsapp_connection', {
+      account: accountEditor.value.name,
+      retry_subscribe: retrySubscribe ? 1 : 0,
+    })
+    accountDiagnostics.value = res
+    if (res?.ready && (!res.issues || res.issues.length === 0)) {
+      toast.success('Meta configuration checks passed.')
+    } else if (res?.issues?.length) {
+      toast.warning(res.issues[0].title)
+    }
+  } catch (caught) {
+    toast.error(errorText(caught, 'Could not check live Meta status.'))
+  } finally {
+    checkingAccountHealth.value = false
+  }
+}
+
 async function load() {
+  const request = ++replyRequest
   loading.value = true
   error.value = null
   const isLive = Boolean(window.csrf_token)
@@ -246,9 +301,10 @@ async function load() {
       replies.value = fallbackQuickReplies
       return
     }
-    const result = await listQuickReplies(desk.account.value || undefined)
-    replies.value = result || []
+    const result = await listQuickReplies(currentAccount.value || undefined)
+    if (request === replyRequest) replies.value = result || []
   } catch (caught) {
+    if (request !== replyRequest) return
     if (!isLive) {
       replies.value = fallbackQuickReplies
     } else {
@@ -256,7 +312,7 @@ async function load() {
       toast.error(error.value)
     }
   } finally {
-    loading.value = false
+    if (request === replyRequest) loading.value = false
   }
 }
 
@@ -400,6 +456,8 @@ const mostUsedReply = computed(() => {
 })
 
 async function loadTeamMembers() {
+  if (!isManager.value) return
+  const request = ++teamRequest
   const isLive = Boolean(window.csrf_token)
   teamError.value = null
   if (!isLive) {
@@ -419,6 +477,7 @@ async function loadTeamMembers() {
       call('nudg.desk_api.list_team_members', { account }),
       call('nudg.desk_api.list_team_invitations', { account }),
     ])
+    if (request !== teamRequest) return
     teamMembers.value = Array.isArray(res) ? res : []
     pendingInvites.value = Array.isArray(invites) ? invites : []
     if (!Array.isArray(res)) {
@@ -426,12 +485,13 @@ async function loadTeamMembers() {
       toast.error(teamError.value)
     }
   } catch (caught) {
+    if (request !== teamRequest) return
     teamMembers.value = []
     pendingInvites.value = []
     teamError.value = errorText(caught)
     toast.error(teamError.value)
   } finally {
-    teamLoading.value = false
+    if (request === teamRequest) teamLoading.value = false
   }
 }
 
@@ -554,6 +614,13 @@ function removeReply() {
 watch(
   () => desk.account.value,
   () => {
+    replies.value = []
+    teamMembers.value = []
+    pendingInvites.value = []
+    showCreateModal.value = false
+    showAddMemberModal.value = false
+    showEditMemberModal.value = false
+    accountEditorOpen.value = false
     void load()
     void loadTeamMembers()
   },
@@ -569,6 +636,7 @@ onMounted(() => {
 <template>
   <DeskPage variant="scroll">
     <template #actions>
+      <AccountSelect inline />
       <Button
         variant="subtle"
         size="sm"
@@ -582,7 +650,9 @@ onMounted(() => {
     </template>
 
     <template #tabs>
+      <Select class="sm:hidden" aria-label="Workspace settings section" :model-value="activeTab" :options="tabOptions" @update:model-value="selectTab" />
       <TabButtons
+        class="hidden sm:flex"
         :model-value="activeTab"
         :options="tabOptions"
         variant="underline"
@@ -723,7 +793,7 @@ onMounted(() => {
         </DeskCard>
 
         <DeskCard>
-          <div class="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
+          <div class="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-surface-green-1 text-ink-green-7">
             <span class="lucide-shield-check size-5" />
           </div>
           <h3 class="text-sm font-semibold text-ink-gray-9">Agent Role & Permissions</h3>
@@ -805,7 +875,7 @@ onMounted(() => {
 
           <div>
             <span class="font-semibold text-ink-gray-5">Meta Messaging Tier</span>
-            <p class="mt-1 text-emerald-700 font-bold">Tier 1 · 10,000 unique recipients / 24h</p>
+            <p class="mt-1 text-ink-green-8 font-bold">Tier 1 · 10,000 unique recipients / 24h</p>
           </div>
 
           <div class="col-span-2">
@@ -1015,6 +1085,67 @@ onMounted(() => {
         <Checkbox v-model="accountEditor.is_default" label="Default account" />
         <p class="-mt-2 text-xs text-ink-gray-6">The first number you connect is the default. Later numbers stay optional until you check this. Inbox and assignment use the default among the numbers assigned to each person.</p>
         <Checkbox v-model="accountEditor.auto_read_receipts" label="Send read receipts" />
+        <div v-if="desk.mode.value === 'live'" class="rounded-lg border border-outline-gray-2 bg-surface-gray-1 p-3 space-y-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <p class="text-xs font-semibold text-ink-gray-9">Live Meta Connection</p>
+              <p class="text-[11px] text-ink-gray-6">Verify webhook subscription, phone status, and callback overrides directly with Meta.</p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              :loading="checkingAccountHealth"
+              loading-text="Checking…"
+              label="Check Meta Status"
+              @click="checkAccountHealth(false)"
+            />
+          </div>
+          <div v-if="accountDiagnostics" class="space-y-2">
+            <div class="flex flex-wrap gap-1.5 text-[11px]">
+              <span
+                class="rounded-full px-2 py-0.5 font-medium"
+                :class="accountDiagnostics.checks.app_subscribed ? 'bg-surface-green-2 text-ink-green-7' : 'bg-surface-red-2 text-ink-red-7'"
+              >
+                Webhook: {{ accountDiagnostics.checks.app_subscribed ? 'Subscribed' : 'Not subscribed' }}
+              </span>
+              <span
+                v-if="accountDiagnostics.checks.phone_status"
+                class="rounded-full px-2 py-0.5 font-medium"
+                :class="accountDiagnostics.checks.phone_status === 'CONNECTED' ? 'bg-surface-green-2 text-ink-green-7' : 'bg-surface-red-2 text-ink-red-7'"
+              >
+                Phone: {{ accountDiagnostics.checks.phone_status }}
+              </span>
+            </div>
+            <p v-if="accountDiagnostics.ready && !accountDiagnostics.issues.length" class="text-xs font-medium text-ink-green-7">
+              Ready to send and receive messages.
+            </p>
+            <div
+              v-for="(issue, idx) in accountDiagnostics.issues"
+              :key="idx"
+              class="rounded border bg-surface-white p-2.5"
+              :class="issue.severity === 'error' ? 'border-outline-red-2' : 'border-outline-amber-2'"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <p class="text-xs font-semibold text-ink-gray-9">{{ issue.title }}</p>
+                <span v-if="issue.code" class="rounded bg-surface-gray-2 px-1.5 py-0.5 text-[10px] font-mono text-ink-gray-7">
+                  Meta #{{ issue.code }}
+                </span>
+              </div>
+              <p v-if="issue.detail" class="mt-0.5 text-[11px] text-ink-gray-7">{{ issue.detail }}</p>
+              <p class="mt-1 text-[11px] font-medium text-ink-gray-8">How to fix: {{ issue.action }}</p>
+            </div>
+            <div v-if="accountDiagnostics.checks.app_subscribed === false" class="flex justify-end">
+              <Button
+                variant="solid"
+                theme="blue"
+                size="sm"
+                :loading="checkingAccountHealth"
+                label="Retry Webhook Subscription"
+                @click="checkAccountHealth(true)"
+              />
+            </div>
+          </div>
+        </div>
       </div>
       <template #actions>
         <div class="flex w-full justify-end gap-2">

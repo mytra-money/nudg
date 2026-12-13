@@ -55,10 +55,13 @@ class DeskContactRepository:
 		consent_status: str,
 		reason: str | None = None,
 	) -> None:
-		"""Record a consent keyword without changing the WhatsApp profile.
-
-		Unsubscribe is the checkbox on the campaign audience. Blocking a profile
-		is a separate action and is not done from a reply.
-		"""
-		if not contact_id or not consent_status:
+		"""Record the latest consent decision on the account's own profile."""
+		if not contact_id or not frappe.db.has_column("WA Profile", "consent_status"):
 			return
+		if not frappe.db.exists("WA Profile", contact_id):
+			return
+		frappe.db.set_value("WA Profile", contact_id, {
+			"consent_status": consent_status,
+			"consent_reason": reason,
+			"consent_recorded_at": frappe.utils.now_datetime(),
+		})

@@ -15,10 +15,15 @@ class TestCampaignParity(unittest.TestCase):
 
 	def setUp(self):
 		super().setUp()
-		frappe.local.flags = frappe._dict(mute_messages=True, in_test=True)
-		frappe.local.session = frappe._dict(user="Administrator")
 		self.mock_db = MagicMock()
-		frappe.local.db = self.mock_db
+		context = patch.multiple(
+			frappe.local,
+			flags=frappe._dict(mute_messages=True, in_test=True),
+			session=frappe._dict(user="Administrator"),
+			db=self.mock_db,
+		)
+		context.start()
+		self.addCleanup(context.stop)
 
 	def test_build_template_body_components_array(self):
 		"""Positional array JSON converts to Meta text parameter components."""
@@ -60,16 +65,26 @@ class TestCampaignParity(unittest.TestCase):
 	def test_check_recipient_consent_opted_out(self):
 		"""Consent check returns False for opted-out contact."""
 		self.mock_db.exists.return_value = True
-		self.mock_db.get_value.return_value = "Opted-Out"
-		allowed = campaigns.check_recipient_consent(profile="contact_opted_out")
+		self.mock_db.get_value.return_value = frappe._dict(status="Active", consent_status="Opted-Out")
+		allowed = campaigns.check_recipient_consent(profile="contact_opted_out", account="WA-1")
 		self.assertFalse(allowed)
 
 	def test_check_recipient_consent_active(self):
 		"""Consent check returns True for active subscribed contact."""
 		self.mock_db.exists.return_value = True
-		self.mock_db.get_value.return_value = "Opted-In"
-		allowed = campaigns.check_recipient_consent(profile="contact_opted_in")
+		self.mock_db.get_value.return_value = frappe._dict(status="Active", consent_status="Opted-In")
+		allowed = campaigns.check_recipient_consent(profile="contact_opted_in", account="WA-1")
 		self.assertTrue(allowed)
+
+	def test_check_recipient_consent_rejects_pending_and_mismatched_recipient(self):
+		self.mock_db.has_column.return_value = True
+		self.mock_db.get_value.return_value = frappe._dict(
+			phone_number="+15551112222", status="Active", consent_status="Pending"
+		)
+		self.assertFalse(campaigns.check_recipient_consent(profile="CONTACT-A", account="WA-1"))
+		self.mock_db.get_value.return_value.consent_status = "Opted-In"
+		self.assertFalse(campaigns.check_recipient_consent("CONTACT-A", "+15556667777", "WA-1"))
+		self.assertEqual(self.mock_db.get_value.call_args.args[1], {"name": "CONTACT-A", "whatsapp_account": "WA-1"})
 
 	def test_scheduled_campaign_runner_uses_whatsapp_campaign(self):
 		"""The minute job creates bulk messages from WhatsApp Campaign, not UTM Campaign."""
@@ -77,6 +92,52 @@ class TestCampaignParity(unittest.TestCase):
 			executed = campaigns.check_and_run_scheduled_campaigns(now=False)
 		self.assertEqual(executed, ["BULK-1"])
 		mock_send.assert_called_once_with()
+
+	def test_scheduled_campaign_checks_consent_for_the_sending_account(self):
+		from nudg.services.campaign_schedules import create_bulk_from_whatsapp_campaign
+
+		eligible = "+15551112222"
+		pending = "+15553334444"
+		recipients = [{"mobile_number": eligible}, {"mobile_number": pending}]
+		schedule = frappe._dict(name="SCHED-1", whatsapp_account="WA-1", recipients=recipients)
+		step = frappe._dict(name="STEP-1", whatsapp_template="APPROVED")
+		bulk = MagicMock()
+		bulk.name = "BULK-1"
+		with (
+			patch("frappe.get_doc", return_value=bulk) as make_bulk,
+			patch("nudg.services.display_titles.template_titles", return_value={"APPROVED": "Test template"}),
+			patch.object(
+				campaigns,
+				"check_recipient_consent",
+				side_effect=lambda *, phone_number, account: account == "WA-1" and phone_number == eligible,
+			),
+		):
+			self.assertEqual(create_bulk_from_whatsapp_campaign(schedule, None, step), "BULK-1")
+
+		payload = make_bulk.call_args.args[0]
+		self.assertEqual(payload["whatsapp_account"], "WA-1")
+		self.assertEqual([row["mobile_number"] for row in payload["recipients"]], [eligible])
+		bulk.submit.assert_called_once_with()
+
+	def test_bulk_counts_a_failed_provider_attempt_as_failed(self):
+		from nudg.services import bulk
+
+		doc = frappe._dict(name="BULK-1", whatsapp_account="WA-1", template="APPROVED")
+		self.mock_db.get_value.side_effect = [
+			frappe._dict(status="Approved", whatsapp_account="WA-1"),
+			"Failed",
+		]
+		with (
+			patch("frappe.get_doc", return_value=doc),
+			patch.object(bulk, "_already_attempted", return_value=False),
+			patch.object(bulk, "_mark_attempted"),
+			patch.object(bulk, "check_recipient_consent", return_value=True),
+			patch.object(bulk, "_bump") as bump,
+			patch.object(bulk, "_finish"),
+			patch("nudg.integrations.whatsapp.adapter.send_template", return_value="MSG-FAILED"),
+		):
+			bulk.send_one("BULK-1", {"mobile_number": "+15551112222"})
+		bump.assert_called_once_with("BULK-1", "failed_count")
 
 	def test_recalculate_campaign_funnel_counts(self):
 		"""Funnel aggregation correctly tallies Sent, Delivered, Read, and Failed."""
@@ -110,7 +171,7 @@ class TestCampaignParity(unittest.TestCase):
 		self, mock_adapter_send, mock_get_connector, mock_consent
 	):
 		"""Opted-out recipient is skipped with status 'Skipped: Opted Out' and active recipient is sent."""
-		mock_consent.side_effect = lambda prof, phone: False if prof == "opted_out_user" else True
+		mock_consent.side_effect = lambda prof, phone, account: False if prof == "opted_out_user" else True
 		mock_adapter_send.return_value = "MSG-001"
 		mock_get_connector.return_value = None
 
@@ -149,13 +210,14 @@ class TestCampaignParity(unittest.TestCase):
 			"save": MagicMock(),
 		})
 
+		self.mock_db.get_value.return_value = frappe._dict(status="Approved", whatsapp_account="WA-ACC-1", language="en")
 		with patch("frappe.get_doc", return_value=doc), \
 		     patch("frappe.has_permission", return_value=True), \
 		     patch("nudg.services.campaigns.recalculate_campaign_funnel_counts"):
 			res = campaigns.run_campaign("CAMP-TEST-1")
 
 			self.assertEqual(doc.whatsapp_recipients[0].status, "Skipped: Opted Out")
-			self.assertIn("opted out", doc.whatsapp_recipients[0].error_message)
+			self.assertIn("no active WhatsApp opt-in", doc.whatsapp_recipients[0].error_message)
 
 			self.assertEqual(doc.whatsapp_recipients[1].status, "Sent")
 			self.assertEqual(doc.whatsapp_recipients[1].message, "MSG-001")
@@ -205,6 +267,7 @@ class TestCampaignParity(unittest.TestCase):
 				return message
 			return doc
 
+		self.mock_db.get_value.return_value = frappe._dict(status="Approved", whatsapp_account="WA-ACC-1", language="en")
 		with patch("nudg.integrations.whatsapp.adapter.is_installed", return_value=True), \
 		     patch("nudg.integrations.whatsapp.adapter.send_template", return_value="MSG-001") as mock_send, \
 		     patch("frappe.get_doc", side_effect=fake_get_doc), \

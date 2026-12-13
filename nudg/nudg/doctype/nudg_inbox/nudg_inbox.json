@@ -1,0 +1,170 @@
+{
+ "actions": [],
+ "autoname": "hash",
+ "creation": "2026-12-07 05:15:00.000000",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "inbox_name",
+  "nudg_company",
+  "status",
+  "website_token",
+  "hmac_secret",
+  "column_break_main",
+  "widget_color",
+  "welcome_title",
+  "welcome_tagline",
+  "section_break_widget",
+  "allowed_domains",
+  "pre_chat_enabled",
+  "auto_embed_on_site",
+  "column_break_bot",
+  "whatsapp_fallback_account",
+  "external_site",
+  "section_break_members",
+  "members"
+ ],
+ "fields": [
+  {
+   "fieldname": "inbox_name",
+   "fieldtype": "Data",
+   "in_list_view": 1,
+   "label": "Inbox Name",
+   "reqd": 1
+  },
+  {
+   "fieldname": "nudg_company",
+   "fieldtype": "Link",
+   "in_standard_filter": 1,
+   "label": "Company",
+   "options": "Nudg Company"
+  },
+  {
+   "default": "Active",
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Status",
+   "options": "Active\nDisabled",
+   "reqd": 1
+  },
+  {
+   "fieldname": "website_token",
+   "fieldtype": "Data",
+   "label": "Website Token",
+   "read_only": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "hmac_secret",
+   "fieldtype": "Password",
+   "label": "HMAC Secret"
+  },
+  {
+   "fieldname": "column_break_main",
+   "fieldtype": "Column Break"
+  },
+  {
+   "default": "#16a34a",
+   "fieldname": "widget_color",
+   "fieldtype": "Color",
+   "label": "Widget Color"
+  },
+  {
+   "fieldname": "welcome_title",
+   "fieldtype": "Data",
+   "label": "Welcome Title"
+  },
+  {
+   "fieldname": "welcome_tagline",
+   "fieldtype": "Small Text",
+   "label": "Welcome Tagline"
+  },
+  {
+   "fieldname": "section_break_widget",
+   "fieldtype": "Section Break",
+   "label": "Chat Settings"
+  },
+  {
+   "fieldname": "allowed_domains",
+   "fieldtype": "Small Text",
+   "label": "Allowed Domains"
+  },
+  {
+   "default": "1",
+   "fieldname": "pre_chat_enabled",
+   "fieldtype": "Check",
+   "label": "Ask Name & Email Before Chat"
+  },
+  {
+   "default": "0",
+   "fieldname": "auto_embed_on_site",
+   "fieldtype": "Check",
+   "label": "Auto-Embed on This Site's Web Pages"
+  },
+  {
+   "fieldname": "column_break_bot",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "whatsapp_fallback_account",
+   "fieldtype": "Link",
+   "label": "WhatsApp Fallback Account",
+   "options": "WA Account"
+  },
+  {
+   "fieldname": "external_site",
+   "fieldtype": "Link",
+   "label": "External Site",
+   "options": "Nudg External Site"
+  },
+  {
+   "fieldname": "section_break_members",
+   "fieldtype": "Section Break",
+   "label": "Inbox Members"
+  },
+  {
+   "fieldname": "members",
+   "fieldtype": "Table",
+   "label": "Members",
+   "options": "Nudg Inbox Member"
+  }
+ ],
+ "index_web_pages_for_search": 0,
+ "links": [],
+ "modified": "2026-12-11 00:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "Nudg",
+ "name": "Nudg Inbox",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  },
+  {
+   "create": 1,
+   "delete": 1,
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp Manager",
+   "write": 1
+  },
+  {
+   "read": 1,
+   "report": 1,
+   "role": "WhatsApp User"
+  }
+ ],
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

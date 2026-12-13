@@ -56,52 +56,6 @@ class SessionManager:
 		for name in expired:
 			_timeout_session(name)
 
-	def get_conversation_history(self, limit: int = 20) -> list[dict]:
-		"""Recent text messages with this phone, oldest first, for the AI prompt."""
-		try:
-			from nudg.integrations.site_store import history
-
-			remote = history(self.phone_number, self.account, limit)
-			if remote is not None:
-				return remote
-		except Exception:
-			frappe.log_error(title="Chatbot remote history lookup failed")
-		try:
-			profile_names = frappe.get_all(
-				"WA Profile",
-				filters={"phone_number": self.phone_number},
-				pluck="name",
-			) if frappe.db.exists("DocType", "WA Profile") else []
-			filters = {"whatsapp_account": self.account} if self.account else {}
-			or_filters = [["from", "=", self.phone_number]]
-			if profile_names:
-				or_filters.append(["to", "in", profile_names])
-			else:
-				or_filters.append(["to", "=", self.phone_number])
-			rows = frappe.get_all(
-				"WA Message",
-				filters=filters,
-				or_filters=or_filters,
-				fields=["direction", "message", "creation"],
-				order_by="creation desc",
-				limit=limit,
-			)
-		except Exception:
-			frappe.log_error(title="Chatbot history lookup failed")
-			return []
-
-		history = []
-		for row in reversed(rows):
-			direction = row.get("direction") if isinstance(row, dict) else row.direction
-			message = row.get("message") if isinstance(row, dict) else row.message
-			created = row.get("creation") if isinstance(row, dict) else row.creation
-			history.append({
-				"direction": "Incoming" if direction == "Incoming" else "Outgoing",
-				"message": message or "",
-				"timestamp": created,
-			})
-		return history
-
 
 def _timeout_session(name: str) -> None:
 	session = frappe.get_doc("WA Chatbot Session", name)

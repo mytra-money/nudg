@@ -107,7 +107,14 @@ def send_one(bulk_name: str, recipient: dict):
 	_mark_attempted(bulk_name, phone)
 
 	doc = frappe.get_doc("WA Bulk Message", bulk_name)
-	if not check_recipient_consent(phone_number=phone):
+	if not check_recipient_consent(phone_number=phone, account=doc.whatsapp_account):
+		_bump(doc.name, "failed_count")
+		_finish(doc.name)
+		return
+
+	template = frappe.db.get_value("WA Template", doc.template, ["status", "whatsapp_account"], as_dict=True)
+	if not template or template.status != "Approved" or template.whatsapp_account != doc.whatsapp_account:
+		_bump(doc.name, "failed_count")
 		_finish(doc.name)
 		return
 
@@ -131,7 +138,8 @@ def send_one(bulk_name: str, recipient: dict):
 		)
 		if message_name and frappe.db.has_column("WA Message", "bulk_message"):
 			frappe.db.set_value("WA Message", message_name, "bulk_message", doc.name, update_modified=False)
-		_bump(doc.name, "sent_count")
+		status = frappe.db.get_value("WA Message", message_name, "status") if message_name else None
+		_bump(doc.name, "sent_count" if status in ("Sent", "Delivered", "Read") else "failed_count")
 	except Exception:
 		frappe.log_error(title=f"Bulk WhatsApp send failed: {doc.name}")
 		_bump(doc.name, "failed_count")
@@ -164,6 +172,16 @@ def resend_one(bulk_name: str, message_name: str):
 	message = frappe.get_doc("WA Message", message_name)
 	phone = frappe.db.get_value("WA Profile", message.to, "phone_number") or message.to
 	bulk = frappe.get_doc("WA Bulk Message", bulk_name)
+	if bulk.whatsapp_account != message.whatsapp_account or not check_recipient_consent(
+		profile=message.to, phone_number=phone, account=bulk.whatsapp_account
+	):
+		return
+	template_row = frappe.db.get_value(
+		"WA Template", message.whatsapp_template, ["status", "whatsapp_account"], as_dict=True
+	)
+	if not template_row or template_row.status != "Approved" or template_row.whatsapp_account != bulk.whatsapp_account:
+		return
+
 	components = None
 	raw = message.get("template_body_parameters")
 	if raw:
@@ -178,10 +196,14 @@ def resend_one(bulk_name: str, message_name: str):
 		new_name = adapter.send_template(
 			template=message.whatsapp_template or bulk.template,
 			to=phone,
+			account=bulk.whatsapp_account,
 			reference_doctype="WA Bulk Message",
 			reference_docname=bulk_name,
 			components=components,
 		)
+		status = frappe.db.get_value("WA Message", new_name, "status") if new_name else None
+		if status not in ("Sent", "Delivered", "Read"):
+			return
 		if new_name and frappe.db.has_column("WA Message", "bulk_message"):
 			frappe.db.set_value("WA Message", new_name, "bulk_message", bulk_name, update_modified=False)
 		frappe.db.set_value("WA Message", message_name, "status", "Sent", update_modified=False)

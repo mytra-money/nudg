@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import frappe
 from werkzeug.wrappers import Response
 
+from nudg.hooks import override_whitelisted_methods
 from nudg.integrations import webhook
 
 
@@ -40,6 +41,9 @@ class TestWebhookReceiver(unittest.TestCase):
 		self.mock_request.method = "GET"
 		self.mock_request.args = {}
 		self.mock_request.get_data.return_value = b""
+		self.mock_request.get_data.side_effect = lambda *, as_text=False: (
+			self.mock_request.get_data.return_value.decode() if as_text else self.mock_request.get_data.return_value
+		)
 		frappe.local.request = self.mock_request
 
 	def tearDown(self):
@@ -61,7 +65,7 @@ class TestWebhookReceiver(unittest.TestCase):
 
 	def test_get_challenge_verification_success(self):
 		"""GET with valid hub.mode and verify_token returns raw challenge text/plain."""
-		frappe.form_dict = frappe._dict({
+		frappe.local.form_dict = frappe._dict({
 			"hub.mode": "subscribe",
 			"hub.verify_token": "correct_token_123",
 			"hub.challenge": "1155993388",
@@ -71,7 +75,11 @@ class TestWebhookReceiver(unittest.TestCase):
 		frappe.db.exists.side_effect = lambda dt, filters=None: dt in ("DocType", "WA Settings")
 		frappe.db.get_single_value.return_value = "correct_token_123"
 
-		resp = webhook.handler()
+		with (
+			patch("frappe.get_single", return_value={"webhook_verify_token": "correct_token_123"}),
+			patch("whatsapp.whatsapp.webhook.log"),
+		):
+			resp = webhook.handler()
 		self.assertIsInstance(resp, Response)
 		self.assertEqual(resp.status_code, 200)
 		self.assertEqual(resp.mimetype, "text/plain")
@@ -79,7 +87,7 @@ class TestWebhookReceiver(unittest.TestCase):
 
 	def test_get_challenge_verification_token_mismatch(self):
 		"""GET with incorrect verify token returns 403."""
-		frappe.form_dict = frappe._dict({
+		frappe.local.form_dict = frappe._dict({
 			"hub.mode": "subscribe",
 			"hub.verify_token": "wrong_token",
 			"hub.challenge": "1155993388",
@@ -90,158 +98,93 @@ class TestWebhookReceiver(unittest.TestCase):
 		frappe.db.get_value.return_value = None  # No channel matches
 		frappe.db.get_single_value.return_value = "correct_token_123"
 
-		resp = webhook.handler()
+		with (
+			patch("frappe.get_single", return_value={"webhook_verify_token": "correct_token_123"}),
+			patch("whatsapp.whatsapp.webhook.log"),
+		):
+			resp = webhook.handler()
 		self.assertIsInstance(resp, Response)
 		self.assertEqual(resp.status_code, 403)
 		self.assertIn("mismatch", resp.get_data(as_text=True))
 
 	def test_get_challenge_invalid_mode(self):
-		"""GET with invalid mode returns 400."""
-		frappe.form_dict = frappe._dict({
+		"""GET with invalid mode returns 403."""
+		frappe.local.form_dict = frappe._dict({
 			"hub.mode": "invalid_mode",
 			"hub.verify_token": "correct_token_123",
 			"hub.challenge": "1155993388",
 		})
 		frappe.local.request.method = "GET"
 
-		resp = webhook.handler()
+		with (
+			patch("frappe.get_single", return_value={"webhook_verify_token": "correct_token_123"}),
+			patch("whatsapp.whatsapp.webhook.log"),
+		):
+			resp = webhook.handler()
 		self.assertIsInstance(resp, Response)
-		self.assertEqual(resp.status_code, 400)
+		self.assertEqual(resp.status_code, 403)
 
-	# -------------------------------------------------------------------------
-	# 2. POST HMAC Signature Verification Tests
-	# -------------------------------------------------------------------------
+	def test_post_without_configured_secret_is_rejected_before_dispatch(self):
+		self.mock_request.method = "POST"
+		frappe.db.get_single_value.return_value = ""
+		with patch("nudg.integrations.coexistence.consume") as consume:
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
+		consume.assert_not_called()
 
-	def test_post_signature_mismatch_throws_auth_error(self):
-		"""POST with invalid HMAC signature throws AuthenticationError."""
-		secret = "my_app_secret"
-		payload = json.dumps({"entry": []}).encode("utf-8")
+	def test_masked_webhook_secret_cannot_be_used_as_plaintext(self):
+		self.mock_request.method = "POST"
+		frappe.db.get_single_value.return_value = "********"
+		with (
+			patch.object(frappe, "get_meta", side_effect=RuntimeError("metadata unavailable")),
+			patch.object(webhook, "verify_webhook_signature") as verify,
+			self.assertRaises(frappe.AuthenticationError),
+		):
+			webhook.handler()
+		verify.assert_not_called()
 
-		frappe.local.request.method = "POST"
-		frappe.local.request.get_data.return_value = payload
+	def test_both_public_routes_require_a_signature_before_dispatch(self):
+		self.mock_request.method = "POST"
+		overrides = {route: [target] for route, target in override_whitelisted_methods.items()}
+		with (
+			patch.object(frappe, "get_hooks", return_value=overrides),
+			patch.object(webhook, "_read_webhook_secret", return_value="test-secret"),
+			patch.object(frappe, "get_request_header", return_value=""),
+			patch("nudg.integrations.site_store.ingest") as ingest,
+		):
+			for route in ("nudg.integrations.webhook.handler", "whatsapp.whatsapp.webhook.handler"):
+				with self.subTest(route=route), self.assertRaises(frappe.AuthenticationError):
+					frappe.get_attr(frappe.override_whitelisted_method(route))()
+		ingest.assert_not_called()
 
-		with patch("frappe.get_request_header", return_value="sha256=invalidhash12345"):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+	def test_post_bad_signature_is_rejected_before_dispatch(self):
+		self.mock_request.method = "POST"
+		frappe.db.get_single_value.return_value = "test-secret"
+		self.mock_request.get_data.return_value = b'{"entry": []}'
+		with patch("frappe.get_request_header", return_value="sha256=invalid"), \
+			patch("nudg.integrations.coexistence.consume") as consume:
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
+		consume.assert_not_called()
 
-	def test_post_signature_valid(self):
-		"""POST with valid HMAC signature succeeds."""
-		secret = "my_app_secret"
-		payload = json.dumps({"entry": []}).encode("utf-8")
-		valid_hash = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+	def test_valid_signed_payload_preserves_raw_data_and_delegates(self):
+		payload = {"entry": [{"changes": [{"field": "messages", "value": {"messages": [{"id": "m1"}]}}]}]}
+		raw = json.dumps(payload).encode("utf-8")
+		frappe.db.get_single_value.return_value = "test-secret"
+		self.mock_request.method = "POST"
+		self.mock_request.get_data.return_value = raw
+		signature = "sha256=" + hmac.new(b"test-secret", raw, hashlib.sha256).hexdigest()
+		with patch("frappe.get_request_header", return_value=signature), \
+			patch("nudg.integrations.site_store.account_for_phone", return_value=None), \
+			patch("whatsapp.whatsapp.webhook._handle_messages") as official:
+			self.assertEqual(webhook.handler(), "ok")
+		self.assertEqual(frappe.flags.nudg_webhook_payload, payload)
+		official.assert_called_once_with(payload["entry"][0]["changes"][0]["value"])
 
-		frappe.local.request.method = "POST"
-		frappe.local.request.get_data.return_value = payload
-
-		with patch("frappe.get_request_header", return_value=f"sha256={valid_hash}"):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=secret):
-					resp = webhook.handler()
-					self.assertEqual(resp, "ok")
-
-	# -------------------------------------------------------------------------
-	# 3. Message Ingestion & Deduplication Tests
-	# -------------------------------------------------------------------------
-
-	def test_post_message_deduplication(self):
-		"""Duplicate message ID is skipped without re-saving."""
-		raw_event = {
-			"entry": [
-				{
-					"changes": [
-						{
-							"field": "messages",
-							"value": {
-								"metadata": {"phone_number_id": "100200"},
-								"contacts": [{"profile": {"name": "Bob"}}],
-								"messages": [
-									{"id": "wamid.DUPLICATE123", "from": "15551234567", "type": "text", "text": {"body": "Hi"}}
-								],
-							},
-						}
-					]
-				}
-			]
-		}
-		raw_bytes = json.dumps(raw_event).encode("utf-8")
-		frappe.local.request.method = "POST"
-		frappe.local.request.get_data.return_value = raw_bytes
-
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.is_duplicate_message", return_value=True):
-					with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.save_incoming_message") as mock_save:
-						resp = webhook.handler()
-						self.assertEqual(resp, "ok")
-						mock_save.assert_not_called()
-
-	def test_post_message_ingestion_and_stop_keyword(self):
-		"""Inbound message with 'STOP' triggers consent opt-out."""
-		raw_event = {
-			"entry": [
-				{
-					"changes": [
-						{
-							"field": "messages",
-							"value": {
-								"metadata": {"phone_number_id": "100200"},
-								"contacts": [{"profile": {"name": "Alice"}}],
-								"messages": [
-									{"id": "wamid.STOP123", "from": "15559998888", "type": "text", "text": {"body": "STOP"}}
-								],
-							},
-						}
-					]
-				}
-			]
-		}
-		raw_bytes = json.dumps(raw_event).encode("utf-8")
-		frappe.local.request.method = "POST"
-		frappe.local.request.get_data.return_value = raw_bytes
-
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.is_duplicate_message", return_value=False):
-					with patch("nudg.integrations.repository.contact_repo.DeskContactRepository.get_or_create_contact", return_value="Alice-Contact"):
-						with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.save_incoming_message", return_value={"record_name": "MSG-99", "content": "STOP"}):
-							with patch("nudg.integrations.repository.contact_repo.DeskContactRepository.update_consent") as mock_consent:
-								resp = webhook.handler()
-								self.assertEqual(resp, "ok")
-								mock_consent.assert_called_once_with("Alice-Contact", "Opted-Out", reason="STOP keyword")
-
-	def test_post_status_update_delivered(self):
-		"""Incoming status update updates message status in repository."""
-		raw_event = {
-			"entry": [
-				{
-					"changes": [
-						{
-							"field": "messages",
-							"value": {
-								"metadata": {"phone_number_id": "100200"},
-								"statuses": [
-									{"id": "wamid.OUTBOUND123", "status": "delivered", "timestamp": "1700000000"}
-								],
-							},
-						}
-					]
-				}
-			]
-		}
-		raw_bytes = json.dumps(raw_event).encode("utf-8")
-		frappe.local.request.method = "POST"
-		frappe.local.request.get_data.return_value = raw_bytes
-
-		with patch.object(webhook, "_resolve_channel", return_value=None):
-			with patch.object(webhook, "_get_webhook_secret", return_value=None):
-				with patch("nudg.integrations.repository.message_repo.DeskMessageRepository.update_message_status") as mock_status:
-					resp = webhook.handler()
-					self.assertEqual(resp, "ok")
-					mock_status.assert_called_once_with(
-						message_id="wamid.OUTBOUND123",
-					new_status_raw="delivered",
-					timestamp="1700000000",
-					errors=None,
-				)
+	def test_dispatch_error_propagates_for_retry(self):
+		self.mock_request.method = "POST"
+		self.mock_request.get_data.return_value = b'{"entry": []}'
+		with patch.object(webhook, "_verify_meta_signature"), \
+			patch("nudg.integrations.site_store.ingest", side_effect=RuntimeError("storage unavailable")):
+			with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
+				webhook.handler()

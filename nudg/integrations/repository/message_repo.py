@@ -12,6 +12,18 @@ from typing import Any
 import frappe
 from frappe.utils import now_datetime
 
+from nudg.security import publish_account_event
+
+DELIVERY_STATUSES = {"sent": "Sent", "delivered": "Delivered", "read": "Read", "failed": "Failed"}
+_STATUS_ORDER = ("Pending", *DELIVERY_STATUSES.values())
+
+
+def advances_delivery_status(current: str | None, new: str) -> bool:
+	"""Keep the same status precedence for live and replayed delivery receipts."""
+	return new in _STATUS_ORDER and (
+		current not in _STATUS_ORDER or _STATUS_ORDER.index(new) > _STATUS_ORDER.index(current)
+	)
+
 
 def _saved_message_name(doc: Any, message_id: str | None) -> str | None:
 	"""Return the WA Message name if this delivery was already stored."""
@@ -57,12 +69,16 @@ class DeskMessageRepository:
 		if channel_name and frappe.db.exists("WA Account", channel_name):
 			return channel_name
 
-		if frappe.db.exists("DocType", "WA Settings"):
+		if frappe.db.exists("DocType", "WA Settings") and frappe.get_meta("WA Settings").has_field("default_account"):
 			default_acc = frappe.db.get_single_value("WA Settings", "default_account")
 			if default_acc and frappe.db.exists("WA Account", default_acc):
 				return default_acc
 
 		if frappe.db.exists("DocType", "WA Account"):
+			if frappe.db.has_column("WA Account", "is_default"):
+				default_acc = frappe.db.get_value("WA Account", {"is_default": 1}, "name")
+				if default_acc:
+					return default_acc
 			first_acc = frappe.db.get_value("WA Account", {}, "name")
 			if first_acc:
 				return first_acc
@@ -176,7 +192,8 @@ class DeskMessageRepository:
 				record_name = doc.name
 
 		# Emit realtime broadcast to active browser sessions
-		frappe.publish_realtime(
+		publish_account_event(
+			channel_name,
 			"nudg_message",
 			{
 				"record_name": record_name,
@@ -210,13 +227,7 @@ class DeskMessageRepository:
 		if not message_id:
 			return False
 
-		status_map = {
-			"sent": "Sent",
-			"delivered": "Delivered",
-			"read": "Read",
-			"failed": "Failed",
-		}
-		new_status = status_map.get(str(new_status_raw).lower(), "Sent")
+		new_status = DELIVERY_STATUSES.get(str(new_status_raw).lower(), "Sent")
 
 		if not frappe.db.exists("DocType", "WA Message"):
 			return False
@@ -226,9 +237,7 @@ class DeskMessageRepository:
 			return False
 
 		current_status = frappe.db.get_value("WA Message", name, "status")
-		# Precedence check: Read > Delivered > Sent. Never revert unless marking Failed.
-		rank = {"Sent": 1, "Delivered": 2, "Read": 3, "Failed": 4}
-		if current_status == "Failed" or (rank.get(current_status, 0) >= rank.get(new_status, 0) and new_status != "Failed"):
+		if not advances_delivery_status(current_status, new_status):
 			return False
 
 		updates: dict[str, Any] = {"status": new_status}
@@ -237,7 +246,8 @@ class DeskMessageRepository:
 
 		frappe.db.set_value("WA Message", name, updates)
 
-		frappe.publish_realtime(
+		publish_account_event(
+			frappe.db.get_value("WA Message", name, "whatsapp_account"),
 			"nudg_message_status",
 			{
 				"message_id": message_id,

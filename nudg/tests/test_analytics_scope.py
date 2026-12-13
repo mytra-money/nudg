@@ -12,13 +12,18 @@ from nudg.services import analytics
 
 class TestAnalyticsScope(unittest.TestCase):
 	def setUp(self):
-		frappe.local.flags = frappe._dict(mute_messages=True, in_test=True)
-		frappe.local.session = frappe._dict(user="agent@example.com")
 		self.db = MagicMock()
 		self.db.exists.return_value = True
 		self.db.has_column.return_value = True
 		self.db.count.return_value = 14
-		frappe.local.db = self.db
+		context = patch.multiple(
+			frappe.local,
+			flags=frappe._dict(mute_messages=True, in_test=True),
+			session=frappe._dict(user="agent@example.com"),
+			db=self.db,
+		)
+		context.start()
+		self.addCleanup(context.stop)
 		self.dates = patch.multiple(
 			"nudg.services.analytics",
 			today=lambda: "2026-11-18",

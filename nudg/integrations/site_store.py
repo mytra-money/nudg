@@ -16,7 +16,13 @@ import frappe
 from frappe.utils import now_datetime
 
 from nudg.integrations.erpnext.client import ERPNextClientError
-from nudg.integrations.erpnext.service import _client_for_site, _load_site
+from nudg.integrations.erpnext.service import _client_for_site as _legacy_client_for_site
+from nudg.integrations.erpnext.service import _load_site
+from nudg.integrations.repository.message_repo import DELIVERY_STATUSES, advances_delivery_status
+from nudg.integrations.whatsapp.scoped_api import send_message as send_message
+from nudg.integrations.whatsapp.scoped_api import send_template_message as send_template_message
+from nudg.services.channel_addons import resolve_site, whatsapp_storage_capability
+from nudg.services.channel_addons import _client_for_site as _linked_client_for_site
 
 _MESSAGE_FIELDS = [
 	"name",
@@ -41,9 +47,6 @@ _MESSAGE_FIELDS = [
 	"whatsapp_account",
 ]
 
-_STATUS = {"sent": "Sent", "delivered": "Delivered", "read": "Read", "failed": "Failed"}
-
-
 def stores_remotely(account: str | None) -> bool:
 	"""True when this account's chats are stored on its connected site."""
 	return connected_site(account) is not None
@@ -53,6 +56,22 @@ def connected_site(account: str | None):
 	"""The connected site for an account, or None when chats stay on this site."""
 	if not isinstance(account, str) or not account:
 		return None
+	site = _storage_site(account)
+	return site if site and site.status == "Connected" else None
+
+
+def _storage_site(account: str):
+	"""Find the tenant-checked destination, including configured sites awaiting retry."""
+	site, _ = resolve_site("WA Account", account)
+	if site:
+		if site.status not in ("Connected", "Error") or not site.site_url:
+			return None
+		capability = site.get("whatsapp_storage")
+		if not capability:
+			capability = whatsapp_storage_capability(site)
+			if capability and frappe.db.has_column("Nudg External Site", "whatsapp_storage"):
+				site.db_set("whatsapp_storage", capability, update_modified=False)
+		return site if capability == "Supported" else None
 	try:
 		if not frappe.db.exists("DocType", "WA Account"):
 			return None
@@ -62,61 +81,34 @@ def connected_site(account: str | None):
 		url = frappe.db.get_value("WA Account", account, "erp_site_url")
 	except Exception:
 		return None
-	if status != "Connected" or not isinstance(url, str) or not url.strip():
+	if status not in ("Connected", "Error") or not isinstance(url, str) or not url.strip():
 		return None
 	try:
 		site = _load_site(account)
 	except Exception:
 		return None
-	if site is None or site.status != "Connected":
+	if site is None or site.status not in ("Connected", "Error"):
 		return None
 	return site
 
 
-def payload_is_remote(payload: dict | None) -> bool:
-	"""True when any message in this webhook belongs to a connected site."""
-	try:
-		if not isinstance(payload, dict):
-			return False
-		for entry in payload.get("entry") or []:
-			if not isinstance(entry, dict):
-				continue
-			for change in entry.get("changes") or []:
-				if not isinstance(change, dict):
-					continue
-				phone_id = ((change.get("value") or {}).get("metadata") or {}).get("phone_number_id")
-				account = account_for_phone(phone_id)
-				if account and stores_remotely(account):
-					return True
-	except Exception:
-		return False
-	return False
+def _client_for_site(site):
+	if getattr(site, "doctype", None) == "Nudg External Site":
+		return _linked_client_for_site(site)
+	return _legacy_client_for_site(site)
 
 
 def account_for_phone(phone_number_id: str | None) -> str | None:
 	if not phone_number_id:
 		return None
-	try:
-		rows = frappe.get_all(
-			"WA Account",
-			filters={"phone_id": str(phone_number_id)},
-			fields=["name", "erp_status"],
-			limit_page_length=20,
-		)
-	except Exception:
-		return None
-	if not isinstance(rows, list) or not rows:
-		return None
-	for row in rows:
-		if row.get("erp_status") == "Connected" and isinstance(row.get("name"), str):
-			return row["name"]
-	name = rows[0].get("name")
+	name = frappe.db.get_value("WA Account", {"phone_id": str(phone_number_id)}, "name")
 	return name if isinstance(name, str) and name else None
 
 
 def ingest(payload: dict) -> None:
-	"""Store a verified webhook. Connected accounts write to their site."""
-	from nudg.integrations.whatsapp.adapter import apply_local_webhook
+	"""Route verified changes and persist delivery updates that need replay."""
+	from nudg.integrations.site_sync import queue_delivery_update
+	from nudg.integrations.whatsapp.adapter import apply_local_delivery_status, apply_local_webhook
 
 	for entry in payload.get("entry") or []:
 		if not isinstance(entry, dict):
@@ -126,83 +118,23 @@ def ingest(payload: dict) -> None:
 				continue
 			field = change.get("field")
 			value = change.get("value") or {}
-			phone_id = (value.get("metadata") or {}).get("phone_number_id")
-			account = account_for_phone(phone_id)
-			if field == "messages" and account and _client_delivery(account) and _deliver_remote(account, value):
+			waba_id = str(entry.get("id") or "")
+			if field != "messages":
+				apply_local_webhook(field, value, waba_id)
 				continue
-			apply_local_webhook(field, value)
-			if field == "messages" and account and _client_delivery(account):
-				_remember_statuses(account, value)
-
-
-@frappe.whitelist()
-def send_message(
-	to: str,
-	message: str = "",
-	attach: str | None = None,
-	content_type: str = "text",
-	reply_to: str | None = None,
-	reference_doctype: str | None = None,
-	reference_docname: str | None = None,
-) -> str:
-	"""Store a connected account's outgoing text on that account's site.
-
-	A local account, and any message with a file, keeps the official send.
-	That path still writes the official WhatsApp log.
-	"""
-	target = _desk_target(to)
-	if target and stores_remotely(target["account"]) and not attach:
-		name = send_text(target["phone"], target["account"], message or "") or ""
-		_notify_outgoing(target["profile"], target["account"], message or "", name)
-		return name
-	from whatsapp.whatsapp.api.messages import send_message as official_send_message
-
-	return official_send_message(
-		to=to,
-		message=message,
-		attach=attach,
-		content_type=content_type,
-		reply_to=reply_to,
-		reference_doctype=reference_doctype,
-		reference_docname=reference_docname,
-	)
-
-
-@frappe.whitelist()
-def send_template_message(
-	template: str,
-	to: str,
-	reference_doctype: str | None = None,
-	reference_docname: str | None = None,
-) -> str:
-	"""Store a connected account's template send on that account's site."""
-	target = _desk_target(to)
-	if target and stores_remotely(target["account"]):
-		name = send_template(target["phone"], target["account"], template, None) or ""
-		_notify_outgoing(target["profile"], target["account"], f"Template {template}", name)
-		return name
-	from whatsapp.whatsapp.api.messages import send_template as official_send_template
-
-	return official_send_template(
-		template=template,
-		to=to,
-		reference_doctype=reference_doctype,
-		reference_docname=reference_docname,
-	)
-
-
-def _desk_target(to: str) -> dict | None:
-	"""The local profile the inbox addressed, when it belongs to one account."""
-	if not isinstance(to, str) or not to or not frappe.db.exists("WA Profile", to):
-		return None
-	row = frappe.db.get_value("WA Profile", to, ["name", "whatsapp_account", "phone_number"], as_dict=True)
-	if not isinstance(row, dict):
-		return None
-	account = row.get("whatsapp_account")
-	phone = row.get("phone_number")
-	if not isinstance(account, str) or not isinstance(phone, str) or not phone:
-		return None
-	return {"profile": row.get("name"), "account": account, "phone": phone}
+			account = account_for_phone((value.get("metadata") or {}).get("phone_number_id"))
+			if not account:
+				apply_local_webhook(field, value, waba_id)
+				continue
+			remote = _client_delivery(account)
+			messages = {key: item for key, item in value.items() if key != "statuses"}
+			if value.get("messages") and not (remote and _deliver_remote(account, messages)):
+				apply_local_webhook(field, messages, waba_id)
+				if remote:
+					_remember_messages(account, messages)
+			for status in value.get("statuses") or []:
+				if isinstance(status, dict) and (remote or not apply_local_delivery_status(account, status)):
+					queue_delivery_update(account, status)
 
 
 def _notify_outgoing(profile: str | None, account: str, message: str, name: str) -> None:
@@ -305,7 +237,18 @@ def thread_messages(profile: str, before: str | None, limit: int) -> list[dict] 
 		return None
 	if _client_unreadable(store):
 		return None
-	return rows
+	pending_filters = {
+		"to": profile, "whatsapp_account": account, "direction": "Outgoing", "client_sync": ["in", ["Pending", "Error"]],
+	}
+	if before:
+		pending_filters["creation"] = ["<", before]
+	pending = frappe.get_list(
+		"WA Message", filters=pending_filters, fields=_MESSAGE_FIELDS,
+		order_by="creation desc, name desc", limit_page_length=limit,
+	)
+	remote_ids = {row.get("message_id") for row in rows if row.get("message_id")}
+	rows.extend(row for row in pending if row.get("message_id") not in remote_ids)
+	return sorted(rows, key=lambda row: (str(row.get("creation") or ""), row["name"]), reverse=True)[:limit]
 
 
 def last_incoming_at(profile: str) -> str | None:
@@ -400,12 +343,7 @@ def mark_thread_read(profile: str) -> list[str] | None:
 
 def _client_delivery(account: str) -> bool:
 	"""True when this account should keep chats on a client site, including while that site is down."""
-	try:
-		status = frappe.db.get_value("WA Account", account, "erp_status")
-		url = frappe.db.get_value("WA Account", account, "erp_site_url")
-	except Exception:
-		return False
-	return status in ("Connected", "Error") and isinstance(url, str) and bool(url.strip())
+	return _storage_site(account) is not None
 
 
 def _deliver_remote(account: str, value: dict) -> bool:
@@ -413,22 +351,22 @@ def _deliver_remote(account: str, value: dict) -> bool:
 	from nudg.integrations.site_sync import flush_account, recently_unreachable, site_responds
 
 	try:
-		status = frappe.db.get_value("WA Account", account, "erp_status")
-		if status == "Error":
-			if recently_unreachable(account) or not site_responds(account):
+		site = _storage_site(account)
+		if not site or recently_unreachable(account):
+			return False
+		if site.status == "Error":
+			if not site_responds(account):
 				return False
 			flush_account(account)
-		if not stores_remotely(account):
-			return False
-		RemoteStore.for_account(account).take(value)
+		RemoteStore.for_delivery(account).take(value)
 		return True
 	except Exception:
 		frappe.log_error(title="Remote webhook store")
 		return False
 
 
-def _remember_statuses(account: str, value: dict) -> None:
-	"""Mark the local WA Message so a later sync copies the delivery update."""
+def _remember_messages(account: str, value: dict) -> None:
+	"""Mark locally stored incoming messages for client sync."""
 	from nudg.integrations.site_sync import remember_message
 
 	contacts = value.get("contacts") or []
@@ -444,18 +382,6 @@ def _remember_statuses(account: str, value: dict) -> None:
 			contact_name,
 			"Incoming",
 			str(msg.get("id")),
-			pending=True,
-		)
-	for status in value.get("statuses") or []:
-		if not isinstance(status, dict) or not status.get("id"):
-			continue
-		remember_message(
-			account,
-			str(status.get("recipient_id") or ""),
-			"",
-			"Incoming",
-			str(status.get("id")),
-			status=_STATUS.get(str(status.get("status") or "").lower(), "Pending"),
 			pending=True,
 		)
 
@@ -508,9 +434,7 @@ class RemoteStore:
 	@classmethod
 	def for_delivery(cls, account: str) -> RemoteStore:
 		"""A store that can push held messages while the site status is still Error."""
-		from nudg.integrations.erpnext.service import _client_for_site, _load_site
-
-		site = _load_site(account)
+		site = _storage_site(account)
 		if site is None or not (site.site_url or "").strip() or site.status == "Disabled":
 			frappe.throw(f"WhatsApp account {account} is not connected to an external site.")
 		client = _client_for_site(site)
@@ -525,9 +449,6 @@ class RemoteStore:
 		for msg in value.get("messages") or []:
 			if isinstance(msg, dict):
 				self._incoming(msg, contact_name)
-		for status in value.get("statuses") or []:
-			if isinstance(status, dict):
-				self._status(status)
 
 	def ensure_profile(self, phone: str, display_name: str | None = None) -> str:
 		"""Return the WA Profile name on the connected site."""
@@ -573,12 +494,11 @@ class RemoteStore:
 		if self._remote_account_failed:
 			return ""
 		phone_id = frappe.db.get_value("WA Account", self.account, "phone_id")
+		if not phone_id:
+			self._remote_account_failed = True
+			return ""
 		account_name = frappe.db.get_value("WA Account", self.account, "account_name") or self.account
-		found = None
-		if phone_id:
-			found = self._first("WA Account", ["name"], {"phone_id": phone_id})
-		if not found:
-			found = self._first("WA Account", ["name"], {"account_name": account_name})
+		found = self._first("WA Account", ["name"], {"phone_id": phone_id})
 		if found and found.get("name"):
 			self._remote_account = str(found["name"])
 			return self._remote_account
@@ -588,8 +508,9 @@ class RemoteStore:
 				{
 					"doctype": "WA Account",
 					"account_name": account_name,
+					"app": "whatsapp",
 					"status": "Active",
-					"phone_id": phone_id or "",
+				"phone_id": phone_id,
 				},
 			),
 			down_on_not_found=True,
@@ -653,7 +574,36 @@ class RemoteStore:
 			order_by="creation desc",
 		)
 		stamped = [_present(row, local_profile, self.account) for row in rows]
-		return [row for row in stamped if row]
+		messages = [row for row in stamped if row]
+		# The agent's browser has a Nudg session. Use its permitted local copy to display sent files.
+		media_ids = [
+			row["message_id"] for row in messages
+			if row.get("direction") == "Outgoing" and row.get("media_url") and row.get("message_id")
+		]
+		if media_ids:
+			files = frappe.get_list(
+				"WA Message",
+				filters={"to": local_profile, "whatsapp_account": self.account, "message_id": ["in", media_ids]},
+				fields=["message_id", "media_url"],
+				limit_page_length=len(media_ids),
+			)
+			local_urls = {row["message_id"]: row["media_url"] for row in files if row.get("media_url")}
+			for row in messages:
+				if row.get("message_id") in local_urls and row.get("direction") == "Outgoing":
+					row["media_url"] = local_urls[row["message_id"]]
+		return messages
+
+	def quoted_message(self, phone: str, name: str) -> dict | None:
+		"""Find a quoted row within the connected conversation only."""
+		account = self.remote_account()
+		profile = self._profile_name(phone) if account and phone else None
+		if not profile:
+			return None
+		return self._first(
+			"WA Message",
+			["name", "message_id", "status"],
+			{"name": name, "to": profile, "whatsapp_account": account},
+		)
 
 	def preview_map(self, rows: list[dict]) -> dict[str, tuple[dict, str | None]]:
 		"""Latest message per local profile from one read of the connected site."""
@@ -874,30 +824,24 @@ class RemoteStore:
 		local_profile = self._mirror_profile(phone, contact_name)
 		self._run_side_effects(local_profile, phone, parsed, name, str(message_id))
 
-	def _status(self, status: dict) -> None:
-		message_id = status.get("id")
-		if not message_id:
-			return
-		self.last_push_error = None
-		current = self._message_by_id(str(message_id))
+	def apply_delivery_status(self, status: dict) -> bool:
+		"""Apply a queued receipt only to a message that already exists on the client."""
+		current = self._message_by_id(status["id"])
 		if not current or not current.get("name"):
-			self._status_on_nudg(status)
-			if self.last_push_error or self._account_is_holding():
-				self._hold_status(status)
-			return
-		new_status = _STATUS.get(str(status.get("status") or "").lower(), "Pending")
-		if current.get("status") == new_status:
-			return
+			return False
+		new_status = DELIVERY_STATUSES[status["status"]]
+		if not advances_delivery_status(current.get("status"), new_status):
+			return True
 		values: dict[str, Any] = {"status": new_status}
-		errors = status.get("errors")
-		if errors:
-			import json
-
-			values["error_message"] = json.dumps(errors)
-		_, error = self._attempt(lambda: _set_remote_values(self.client, str(current["name"]), values))
-		if error:
-			self._status_on_nudg(status)
-			self._hold_status(status)
+		conversation = status.get("conversation") or {}
+		if conversation.get("id"):
+			values["conversation_id"] = conversation["id"]
+		if errors := status.get("errors"):
+			values["error_message"] = frappe.as_json(errors)
+		_, error = self._attempt(
+			lambda: _set_remote_values(self.client, str(current["name"]), values, receipt=status)
+		)
+		return error is None
 
 	def push_message(self, row: dict) -> bool:
 		"""Copy one local WA Message onto the client site. Does not run chatbot again."""
@@ -910,7 +854,7 @@ class RemoteStore:
 		current = self._message_by_id(message_id)
 		if current and current.get("name"):
 			new_status = row.get("status") or "Sent"
-			if current.get("status") == new_status:
+			if not advances_delivery_status(current.get("status"), new_status):
 				return True
 			_, error = self._attempt(
 				lambda: _set_remote_values(self.client, str(current["name"]), {"status": new_status})
@@ -920,6 +864,12 @@ class RemoteStore:
 		remote_account = self.remote_account()
 		if not profile or not remote_account:
 			return False
+		if row.get("direction") == "Outgoing":
+			saved, error = self._attempt(
+				lambda: self._copy_outgoing_reply(row, profile, remote_account),
+				down_on_not_found=True,
+			)
+			return error is None and bool(saved and saved.get("name"))
 		saved, error = self._attempt(
 			lambda: self.client.insert_resource(
 				"WA Message",
@@ -948,15 +898,55 @@ class RemoteStore:
 				self.client.call_method("frappe.client.submit", {"doc": saved})
 			except ERPNextClientError:
 				frappe.log_error(title="Remote incoming message submit")
-		else:
-			try:
-				self.client.call_method(
-					"frappe.client.set_value",
-					{"doctype": "WA Message", "name": name, "fieldname": "docstatus", "value": 1},
-				)
-			except ERPNextClientError:
-				frappe.log_error(title="Remote outgoing submit flag")
 		return True
+
+	def _copy_outgoing_reply(self, row: dict, profile: str, account: str) -> dict:
+		# Recheck on a retry after a timeout. The original insert may have committed remotely.
+		existing = self.client.get_resources(
+			"WA Message", fields=["name"],
+			filters={"message_id": row["message_id"], "whatsapp_account": account, "to": profile}, limit=1,
+		)
+		if existing:
+			return existing[0]
+		doc = {
+			"doctype": "WA Message", "to": profile, "whatsapp_account": account, "direction": "Outgoing",
+			"message_id": row["message_id"], "message": row.get("message") or "",
+			"status": row.get("status") or "Sent", "timestamp": row.get("timestamp") or _now(),
+			"context_message_id": row.get("context_message_id"), "reaction": row.get("reaction"),
+			"media_id": row.get("media_id"), "mime_type": row.get("mime_type"),
+		}
+		if row.get("attach"):
+			file = self._copy_reply_file(profile, row["attach"])
+			doc.update(attach=file["name"], media_url=file["file_url"])
+		doctype, name = row.get("reference_doctype"), row.get("reference_docname")
+		if doctype and name and self._has_remote_reference(doctype, name):
+			doc.update(reference_doctype=doctype, reference_docname=name)
+		return self._insert_mirror(doc)
+
+	def _copy_reply_file(self, profile: str, name: str) -> dict:
+		file = frappe.get_doc("File", name)
+		if file.content_hash:
+			found = self.client.get_resources(
+				"File", fields=["name", "file_url"], limit=1,
+				filters={
+					"attached_to_doctype": "WA Profile", "attached_to_name": profile, "is_private": 1,
+					"content_hash": file.content_hash, "file_name": file.file_name,
+				},
+			)
+			if found:
+				return found[0]
+		content = file.get_content(encodings=())
+		if isinstance(content, str):
+			content = content.encode()
+		return self.client.upload_profile_file(profile, file.file_name, content)
+
+	def _has_remote_reference(self, doctype: str, name: str) -> bool:
+		try:
+			return bool(self.client.get_resource(doctype, name))
+		except ERPNextClientError as exc:
+			if exc.status_code == 403:
+				return False
+			raise
 
 	def save_mirror(self, row: dict) -> bool:
 		"""Store a Business-app copy. Does not run the chatbot when this site can."""
@@ -964,13 +954,17 @@ class RemoteStore:
 		phone = str(row.get("customer") or "")
 		if not message_id or not phone:
 			return False
-		current = self._first("WA Message", ["name", "message"], {"message_id": message_id})
+		current = self._message_by_id(message_id, fields=["name", "message"])
 		if current and current.get("name"):
 			new_text = row.get("content") or ""
 			old_text = current.get("message") or ""
 			if new_text and new_text != "[Media]" and (not old_text or old_text == "[Media]"):
+				updates: dict[str, Any] = {"message": new_text}
+				for field in ("media_id", "mime_type", "media_url"):
+					if row.get(field):
+						updates[field] = row[field]
 				_, error = self._attempt(
-					lambda: _set_remote_values(self.client, str(current["name"]), {"message": new_text})
+					lambda: _set_remote_values(self.client, str(current["name"]), updates)
 				)
 				return error is None
 			return True
@@ -978,7 +972,7 @@ class RemoteStore:
 		remote_account = self.remote_account()
 		if not profile or not remote_account:
 			return False
-		doc = {
+		doc: dict[str, Any] = {
 			"doctype": "WA Message",
 			"to": profile,
 			"message": row.get("content") or "",
@@ -988,6 +982,15 @@ class RemoteStore:
 			"message_id": message_id,
 			"timestamp": _timestamp(row.get("timestamp")) if row.get("timestamp") else _now(),
 		}
+		if row.get("is_template"):
+			doc["is_template"] = 1
+			if row.get("template_body_parameters"):
+				doc["template_body_parameters"] = row["template_body_parameters"]
+			if row.get("template_header_parameters"):
+				doc["template_header_parameters"] = row["template_header_parameters"]
+		for field in ("media_id", "mime_type", "media_url", "reaction", "context_message_id"):
+			if row.get(field):
+				doc[field] = row[field]
 		saved, error = self._attempt(
 			lambda: self._insert_mirror(doc),
 			down_on_not_found=True,
@@ -1005,18 +1008,21 @@ class RemoteStore:
 				return message
 			if isinstance(message, str) and message:
 				return {"name": message}
-		except ERPNextClientError:
-			pass
-		saved = self.client.insert_resource("WA Message", doc)
-		if doc.get("direction") == "Outgoing" and isinstance(saved, dict) and saved.get("name"):
-			self.client.call_method(
-				"frappe.client.set_value",
-				{"doctype": "WA Message", "name": saved["name"], "fieldname": "docstatus", "value": 1},
-			)
-		return saved if isinstance(saved, dict) else {}
+		except ERPNextClientError as exc:
+			if not _missing_client_method(exc):
+				raise
+		# Stock WA Message submission would send the mirror again.
+		return self.client.insert_resource("WA Message", doc)
 
-	def _message_by_id(self, message_id: str) -> dict | None:
-		return self._first("WA Message", ["name", "status", "message_id"], {"message_id": message_id})
+	def _message_by_id(self, message_id: str, *, fields: list[str] | None = None) -> dict | None:
+		account = self.remote_account()
+		if not account:
+			return None
+		return self._first(
+			"WA Message",
+			fields or ["name", "status", "message_id"],
+			{"message_id": message_id, "whatsapp_account": account},
+		)
 
 	def _profile_name(self, phone: str) -> str | None:
 		number = _display_phone(phone)
@@ -1066,9 +1072,9 @@ class RemoteStore:
 		down = error is None or is_site_down(error, down_on_not_found=True)
 		if down:
 			try:
-				from whatsapp.whatsapp.webhook import _create_incoming_message
+				from nudg.integrations.whatsapp.adapter import create_incoming_message
 
-				_create_incoming_message(msg, self.account, {"name": contact_name} if contact_name else None)
+				create_incoming_message(msg, self.account, contact_name)
 			except Exception:
 				frappe.log_error(title="Nudg local message hold")
 		remember_message(
@@ -1101,29 +1107,6 @@ class RemoteStore:
 			status="Sent",
 			error=str(error or ""),
 			pending=down,
-		)
-
-	def _account_is_holding(self) -> bool:
-		try:
-			return frappe.db.get_value("WA Account", self.account, "erp_status") == "Error"
-		except Exception:
-			return False
-
-	def _hold_status(self, status: dict) -> None:
-		from nudg.integrations.site_sync import remember_message
-
-		message_id = status.get("id")
-		if not message_id:
-			return
-		remember_message(
-			self.account,
-			str(status.get("recipient_id") or ""),
-			"",
-			"Incoming",
-			str(message_id),
-			status=_STATUS.get(str(status.get("status") or "").lower(), "Pending"),
-			error=str(self.last_push_error or ""),
-			pending=True,
 		)
 
 	def _mirror_profile(self, phone: str, contact_name: str) -> str | None:
@@ -1212,66 +1195,85 @@ class RemoteStore:
 		except (TypeError, ValueError):
 			return 0
 
-	def _status_on_nudg(self, status: dict) -> None:
-		"""Update a message that is still stored on Nudg. The official webhook writes its own log."""
-		message_id = status.get("id")
-		if not message_id:
-			return
-		name = frappe.db.get_value("WA Message", {"message_id": str(message_id)}, "name")
-		if not name:
-			return
-		new_status = _STATUS.get(str(status.get("status") or "").lower(), "Pending")
-		old_status = frappe.db.get_value("WA Message", name, "status")
-		if old_status == new_status:
-			return
-		values: dict[str, Any] = {"status": new_status}
-		errors = status.get("errors")
-		if errors:
-			import json
-
-			values["error_message"] = json.dumps(errors)
-		frappe.db.set_value("WA Message", name, values, update_modified=False)
-
 	def _clear_error(self) -> None:
+		if getattr(self.site, "doctype", None) == "Nudg External Site":
+			return
 		try:
 			frappe.db.set_value("WA Account", self.account, "erp_last_error", "", update_modified=False)
 		except Exception:
 			pass
 
 
-def _set_remote_values(client, name: str, values: dict) -> None:
+def _set_remote_values(client, name: str, values: dict, *, receipt: dict | None = None) -> None:
 	"""Update a submitted WA Message. The resource API refuses that save."""
+	args = {"name": name, "values": values}
+	if receipt is not None:
+		args["receipt"] = receipt
 	try:
-		client.call_method(
-			"nudg.integrations.site_store.update_message_fields",
-			{"name": name, "values": values},
-		)
-	except ERPNextClientError:
+		client.call_method("nudg.integrations.site_store.update_message_fields", args)
+	except ERPNextClientError as exc:
+		if not _missing_client_method(exc):
+			raise
 		client.call_method(
 			"frappe.client.set_value",
 			{"doctype": "WA Message", "name": name, "fieldname": values},
 		)
 
 
-@frappe.whitelist()
-def update_message_fields(name: str, values: dict | str) -> None:
+def _missing_client_method(error: ERPNextClientError) -> bool:
+	"""Allow the standard REST fallback on sites without the Nudg method."""
+	detail = str(error).lower()
+	return error.status_code in (404, 417) and (
+		"no module named" in detail or "has no attribute" in detail or "app nudg is not installed" in detail
+	)
+
+
+def check_client_message_scope(message, permission: str) -> None:
+	"""Authorize a cross-site write against the message's actual WA Profile and account."""
+	from nudg.security import is_account_manager
+
+	account = message.get("whatsapp_account")
+	profile = message.get("to")
+	if (
+		not account
+		or not profile
+		or not is_account_manager(account)
+		or frappe.db.get_value("WA Profile", profile, "whatsapp_account") != account
+	):
+		frappe.throw("You cannot synchronize messages for this WhatsApp account.", frappe.PermissionError)
+	frappe.has_permission("WA Message", permission, doc=message, throw=True, ignore_share_permissions=True)
+
+
+@frappe.whitelist(methods=["POST"])
+def update_message_fields(name: str, values: dict | str, receipt: dict | None = None) -> None:
 	"""Set delivery fields on a WA Message, including a submitted one."""
-	if frappe.session.user in (None, "Guest"):
-		frappe.throw("Log in to update a WhatsApp message.", frappe.PermissionError)
+	from nudg.integrations.whatsapp.adapter import apply_local_delivery_status
+
 	if isinstance(values, str):
 		import json
 
 		values = json.loads(values)
 	if not isinstance(values, dict) or not name:
 		frappe.throw("A message and its new values are required.")
-	allowed = {"status", "error_message", "error_code", "conversation_id", "message"}
+	allowed = {
+		"status", "error_message", "error_code", "conversation_id", "message", "media_id", "mime_type", "media_url",
+	}
 	updates = {field: values.get(field) for field in allowed if field in values}
 	status = updates.get("status")
 	if status is not None and status not in {"Pending", "Sent", "Delivered", "Read", "Failed"}:
 		frappe.throw("That message status is not valid.")
-	if not updates or not frappe.db.exists("WA Message", name):
+	message = frappe.get_doc("WA Message", name, for_update=True)
+	check_client_message_scope(message, "write")
+	if receipt is not None:
+		if not message.message_id or message.message_id != receipt.get("id"):
+			frappe.throw("This delivery receipt does not match the WhatsApp message.")
+		if not apply_local_delivery_status(message.whatsapp_account, receipt, expected_name=message.name):
+			frappe.throw("The WhatsApp message is unavailable for this delivery receipt.")
 		return
-	frappe.db.set_value("WA Message", name, updates, update_modified=False)
+	if status and not advances_delivery_status(message.status, status):
+		return
+	if updates:
+		frappe.db.set_value("WA Message", name, updates, update_modified=False)
 
 
 def _present(row: dict | None, local_profile: str, account: str) -> dict | None:

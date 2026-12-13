@@ -36,13 +36,6 @@ export function useDesk() {
     if (threadStore.profile) await threadStore.syncOpen()
   }
 
-  async function setAccount(name: string) {
-    const selected = name && name !== 'all' ? name : ''
-    if (threadStore.thread && selected && threadStore.thread.profile.whatsapp_account !== selected) {
-      await threadStore.openProfile(null)
-    }
-    await inboxStore.setAccount(selected)
-  }
 
   return {
     inbox,
@@ -59,7 +52,7 @@ export function useDesk() {
     presence,
     load,
     loadLogs,
-    setAccount,
+    setAccount: inboxStore.setAccount,
     refresh,
     openProfile: threadStore.openProfile,
     loadMoreConversations: inboxStore.loadMoreConversations,

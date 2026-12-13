@@ -133,7 +133,7 @@ class DirectMetaCloudApiConnector(BaseWhatsAppConnector):
 	def _get_config(self, channel_doc: Any) -> tuple[str, str, str, str]:
 		phone_number_id = self._get_channel_field(channel_doc, "phone_number_id")
 		access_token = self._get_channel_field(channel_doc, "access_token")
-		api_version = self._get_channel_field(channel_doc, "api_version", "v18.0")
+		api_version = self._get_channel_field(channel_doc, "api_version", "v26.0")
 		base_url = self._get_channel_field(channel_doc, "api_base_url", "https://graph.facebook.com")
 
 		if not phone_number_id:

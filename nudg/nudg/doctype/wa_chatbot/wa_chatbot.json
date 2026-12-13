@@ -14,17 +14,6 @@
   "out_of_hours_message",
   "populate_hours_btn",
   "business_hours",
-  "section_break_ai",
-  "enable_ai",
-  "ai_provider",
-  "ai_api_key",
-  "column_break_ai",
-  "ai_model",
-  "ai_max_tokens",
-  "ai_temperature",
-  "ai_include_history",
-  "ai_history_limit",
-  "ai_system_prompt",
   "section_break_session",
   "session_timeout_minutes",
   "column_break_session",
@@ -91,65 +80,6 @@
    "options": "WA Business Hours"
   },
   {
-   "fieldname": "section_break_ai",
-   "fieldtype": "Section Break",
-   "label": "AI"
-  },
-  {
-   "fieldname": "enable_ai",
-   "fieldtype": "Check",
-   "label": "Enable AI"
-  },
-  {
-   "fieldname": "ai_provider",
-   "fieldtype": "Select",
-   "label": "AI Provider",
-   "options": "\nOpenAI\nAnthropic\nGoogle\nCustom"
-  },
-  {
-   "fieldname": "ai_api_key",
-   "fieldtype": "Password",
-   "label": "AI API Key"
-  },
-  {
-   "fieldname": "column_break_ai",
-   "fieldtype": "Column Break"
-  },
-  {
-   "fieldname": "ai_model",
-   "fieldtype": "Data",
-   "label": "AI Model",
-   "description": "Model name, or a URL when the provider is Custom"
-  },
-  {
-   "fieldname": "ai_max_tokens",
-   "fieldtype": "Int",
-   "label": "Max Tokens",
-   "default": "500"
-  },
-  {
-   "fieldname": "ai_temperature",
-   "fieldtype": "Float",
-   "label": "Temperature",
-   "default": "0.7"
-  },
-  {
-   "fieldname": "ai_include_history",
-   "fieldtype": "Check",
-   "label": "Include History"
-  },
-  {
-   "fieldname": "ai_history_limit",
-   "fieldtype": "Int",
-   "label": "History Limit",
-   "default": "4"
-  },
-  {
-   "fieldname": "ai_system_prompt",
-   "fieldtype": "Text",
-   "label": "System Prompt"
-  },
-  {
    "fieldname": "section_break_session",
    "fieldtype": "Section Break",
    "label": "Session"
@@ -183,7 +113,7 @@
   }
  ],
  "links": [],
- "modified": "2026-11-19 12:00:00.000000",
+ "modified": "2026-12-11 00:00:00.000000",
  "modified_by": "Administrator",
  "module": "Nudg",
  "name": "WA Chatbot",

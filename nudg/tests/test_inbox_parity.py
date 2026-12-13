@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import frappe
 from frappe.utils import now_datetime
 
-from nudg import api, desk_api
+from nudg import api, channels, desk_api
 from nudg.services import assignments
 
 
@@ -31,6 +31,7 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 		frappe.local.session = frappe._dict(user="test_agent@example.com", data=frappe._dict())
 		frappe.local.site = "test.local"
 		self.mock_db = MagicMock()
+		self.mock_db.get_values.return_value = []
 		frappe.local.db = self.mock_db
 
 		self.mock_cache = MagicMock()
@@ -82,9 +83,19 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 			self.assertNotIn(removed, profile_fields)
 
 		site_fields = {field["fieldname"]: field for field in account_site_fields()}
-		self.assertEqual(site_fields["connected_site_tab"]["fieldtype"], "Tab Break")
-		self.assertIn("erp_site_url", site_fields)
-		self.assertIn("erp_inbound_secret", site_fields)
+		self.assertIn("nudg_company", site_fields)
+		self.assertEqual(site_fields["nudg_company"]["options"], "Nudg Company")
+		self.assertNotIn("erp_site_url", site_fields)
+
+	def test_agent_sees_assigned_channel_without_account_settings_access(self):
+		self.mock_db.exists.side_effect = lambda doctype, name: name == "WA Account"
+		with (
+			patch.object(frappe, "has_permission", side_effect=lambda doctype, perm: doctype == "WA Message"),
+			patch.object(api, "_accounts", return_value=[{"name": "Assigned", "account_name": "Sales", "status": "Active"}]),
+		):
+			workspace = channels.get_workspace_channels()
+		self.assertTrue(workspace["capabilities"]["whatsapp"])
+		self.assertEqual([entry["id"] for entry in workspace["channels"]], ["Assigned"])
 
 	# -------------------------------------------------------------------------
 	# 2. Conversation Tags Tests
@@ -105,7 +116,7 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 		self.assertEqual(list_val3, ["Tier1", "Sales"])
 
 	@patch("nudg.services.assignments._notify_inbox")
-	@patch("frappe.publish_realtime")
+	@patch("nudg.services.assignments.publish_account_event")
 	@patch("nudg.services.assignments.ensure_conversation", return_value="CONV-001")
 	@patch("frappe.has_permission", return_value=True)
 	def test_set_conversation_tags(self, mock_perm, mock_ensure, mock_publish, _mock_notify):
@@ -129,7 +140,7 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 			self.assertEqual(add_tag.call_count, 2)
 			remove_tag.assert_not_called()
 			mock_publish.assert_called_once()
-			self.assertEqual(mock_publish.call_args[0][0], "nudg_conversation_tags_updated")
+			self.assertEqual(mock_publish.call_args[0][1], "nudg_conversation_tags_updated")
 
 	# -------------------------------------------------------------------------
 	# 3. Collision Detection & Live Presence Tests
@@ -141,19 +152,21 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 		with self.assertRaises(frappe.PermissionError):
 			api.publish_presence("CONV-001", "viewing")
 
-	@patch("frappe.publish_realtime")
-	def test_publish_presence_viewing(self, mock_publish):
+	@patch("nudg.api._assert_profile_allowed", return_value="WA-1")
+	@patch("nudg.api.publish_account_event")
+	def test_publish_presence_viewing(self, mock_publish, _allowed):
 		"""Verify viewing action broadcasts nudg_agent_viewing."""
 		res = api.publish_presence("CONV-001", "viewing")
 		self.assertEqual(res["status"], "published")
 		self.assertEqual(res["event"], "nudg_agent_viewing")
 		mock_publish.assert_called_once()
-		self.assertEqual(mock_publish.call_args[1]["event"], "nudg_agent_viewing")
-		self.assertEqual(mock_publish.call_args[1]["message"]["conversation_id"], "CONV-001")
-		self.assertTrue(mock_publish.call_args[1]["message"]["active"])
+		self.assertEqual(mock_publish.call_args.args[1], "nudg_agent_viewing")
+		self.assertEqual(mock_publish.call_args.args[2]["conversation_id"], "CONV-001")
+		self.assertTrue(mock_publish.call_args.args[2]["active"])
 
-	@patch("frappe.publish_realtime")
-	def test_publish_presence_typing(self, mock_publish):
+	@patch("nudg.api._assert_profile_allowed", return_value="WA-1")
+	@patch("nudg.api.publish_account_event")
+	def test_publish_presence_typing(self, mock_publish, _allowed):
 		"""Verify typing action broadcasts nudg_agent_typing."""
 		res = api.publish_presence("CONV-001", "typing")
 		self.assertEqual(res["event"], "nudg_agent_typing")
@@ -189,7 +202,8 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 		with patch("nudg.services.assignments.ensure_conversation") as mock_ensure, \
 			 patch("nudg.services.assignments._notify_inbox"), \
 			 patch("frappe.publish_realtime"), \
-			 patch("nudg.services.assignments._sync_todo"):
+			 patch("nudg.services.assignments._sync_todo"), \
+			 patch("nudg.services.assignments.get_user_wa_accounts", return_value=["WA-1"]):
 
 			conv_docs = []
 			for i in range(4):
@@ -197,6 +211,7 @@ class TestInboxAndPresenceParity(unittest.TestCase):
 				c.name = f"CONV-{i+1}"
 				c.profile = f"profile_{i+1}"
 				c.assignee = None
+				c.get.side_effect = lambda field: "WA-1" if field == "whatsapp_account" else None
 				c.assignment_status = "Unassigned"
 				c.assignment_source = "Manual"
 				c.last_assigned_on = None

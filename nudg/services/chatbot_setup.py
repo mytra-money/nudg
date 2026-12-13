@@ -74,10 +74,6 @@ def get_bot(account: str | None) -> dict:
 			"business_hours_only": 0,
 			"out_of_hours_message": "",
 			"business_hours": _hours([]),
-			"enable_ai": 0,
-			"ai_provider": "",
-			"has_ai_key": 0,
-			"ai_model": "",
 			"session_timeout_minutes": 30,
 			"excluded_numbers": [],
 		}
@@ -89,10 +85,6 @@ def get_bot(account: str | None) -> dict:
 		"business_hours_only": cint(bot.business_hours_only),
 		"out_of_hours_message": bot.out_of_hours_message or "",
 		"business_hours": _hours(bot.business_hours),
-		"enable_ai": cint(bot.enable_ai),
-		"ai_provider": bot.ai_provider or "",
-		"has_ai_key": 1 if bot.get_password("ai_api_key", raise_exception=False) else 0,
-		"ai_model": bot.ai_model or "",
 		"session_timeout_minutes": cint(bot.session_timeout_minutes) or 30,
 		"excluded_numbers": [row.phone_number for row in (bot.excluded_numbers or []) if row.phone_number],
 	}
@@ -108,13 +100,7 @@ def save_bot(account: str | None, payload: dict) -> dict:
 	doc.default_response = (payload.get("default_response") or "").strip()
 	doc.business_hours_only = cint(payload.get("business_hours_only"))
 	doc.out_of_hours_message = (payload.get("out_of_hours_message") or "").strip()
-	doc.enable_ai = cint(payload.get("enable_ai"))
-	doc.ai_provider = payload.get("ai_provider") or ""
-	doc.ai_model = (payload.get("ai_model") or "").strip()
 	doc.session_timeout_minutes = cint(payload.get("session_timeout_minutes")) or 30
-	key = (payload.get("ai_api_key") or "").strip()
-	if key:
-		doc.ai_api_key = key
 	doc.set("business_hours", [])
 	for row in _hours(payload.get("business_hours")):
 		doc.append("business_hours", {

@@ -7,6 +7,7 @@ export interface DirectoryProfile {
   phone_number: string
   whatsapp_account: string
   status: string
+  consent_status?: string
   created?: boolean
 }
 
@@ -40,6 +41,8 @@ export function saveDirectoryProfile(payload: {
   phone_number: string
   whatsapp_account: string
   status?: string
+  consent_status?: string
+  consent_source?: string
 }) {
   return call<DirectoryProfile>('nudg.desk_api.save_directory_profile', payload)
 }

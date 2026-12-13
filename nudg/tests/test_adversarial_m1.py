@@ -62,9 +62,13 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		self.mock_request.method = "POST"
 		self.mock_request.args = {}
 		self.mock_request.get_data.return_value = b""
+		self.mock_request.get_data.side_effect = lambda *, as_text=False: (
+			self.mock_request.get_data.return_value.decode() if as_text else self.mock_request.get_data.return_value
+		)
 		frappe.local.request = self.mock_request
 
-		self.secret = "production_super_secret_webhook_key_2026"
+		self.secret = "test_webhook_secret"
+		frappe.db.get_single_value.return_value = self.secret
 		self.raw_payload = json.dumps({
 			"entry": [
 				{
@@ -111,10 +115,8 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		spoofed_header = self._compute_valid_signature(self.raw_payload, attacker_secret)
 
 		with patch("frappe.get_request_header", return_value=spoofed_header):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
 	def test_hmac_tampered_signature_one_bit_rejected(self):
 		"""Valid signature with 1 character flipped must raise AuthenticationError."""
@@ -123,26 +125,20 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		tampered = valid_header[:-1] + ("0" if valid_header[-1] != "0" else "1")
 
 		with patch("frappe.get_request_header", return_value=tampered):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
 	def test_hmac_missing_header_rejected(self):
 		"""Missing X-Hub-Signature-256 header must raise AuthenticationError."""
 		with patch("frappe.get_request_header", return_value=None):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
 	def test_hmac_empty_header_rejected(self):
 		"""Empty string X-Hub-Signature-256 header must raise AuthenticationError."""
 		with patch("frappe.get_request_header", return_value=""):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
 	def test_hmac_malformed_prefixes_rejected(self):
 		"""Header with sha1=, md5=, Bearer, or uppercase SHA256= must raise AuthenticationError."""
@@ -159,10 +155,8 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		for bad_header in malformed_headers:
 			with self.subTest(bad_header=bad_header):
 				with patch("frappe.get_request_header", return_value=bad_header):
-					with patch.object(webhook, "_resolve_channel", return_value=None):
-						with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-							with self.assertRaises(frappe.AuthenticationError):
-								webhook.handler()
+					with self.assertRaises(frappe.AuthenticationError):
+						webhook.handler()
 
 	def test_hmac_payload_tampered_after_signing_rejected(self):
 		"""Signature valid for Payload A, but Payload B sent; must raise AuthenticationError."""
@@ -172,21 +166,19 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 
 		self.mock_request.get_data.return_value = tampered_body
 		with patch("frappe.get_request_header", return_value=sig):
-			with patch.object(webhook, "_resolve_channel", return_value=None):
-				with patch.object(webhook, "_get_webhook_secret", return_value=self.secret):
-					with self.assertRaises(frappe.AuthenticationError):
-						webhook.handler()
+			with self.assertRaises(frappe.AuthenticationError):
+				webhook.handler()
 
 	def test_hmac_timing_attack_uses_compare_digest(self):
 		"""Verify that _verify_signature explicitly delegates to constant-time hmac.compare_digest."""
 		valid_header = self._compute_valid_signature(self.raw_payload, self.secret)
 		with patch("frappe.get_request_header", return_value=valid_header):
 			with patch("hmac.compare_digest", wraps=hmac.compare_digest) as mock_compare:
-				webhook._verify_signature(self.raw_payload, self.secret)
+				webhook._verify_meta_signature()
 				mock_compare.assert_called_once()
 				computed, expected = mock_compare.call_args[0]
-				self.assertEqual(len(computed), 64)
-				self.assertEqual(len(expected), 64)
+				self.assertEqual(len(computed), len(valid_header))
+				self.assertEqual(len(expected), len(valid_header))
 
 	# -------------------------------------------------------------------------
 	# 2. GET Verification Challenge Edge Cases
@@ -203,15 +195,15 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		]
 		for case in test_cases:
 			with self.subTest(case=case):
-				frappe.form_dict = frappe._dict(case)
+				frappe.local.form_dict = frappe._dict(case)
 				resp = webhook.handler()
 				self.assertIsInstance(resp, Response)
-				self.assertEqual(resp.status_code, 400)
+				self.assertEqual(resp.status_code, 403)
 
 	def test_get_challenge_sql_injection_probe_fails(self):
 		"""GET verification with SQL injection token returns 403."""
 		self.mock_request.method = "GET"
-		frappe.form_dict = frappe._dict({
+		frappe.local.form_dict = frappe._dict({
 			"hub.mode": "subscribe",
 			"hub.verify_token": "' OR '1'='1",
 			"hub.challenge": "probe_challenge",
@@ -220,7 +212,8 @@ class TestWebhookAdversarialSecurity(unittest.TestCase):
 		frappe.db.get_value.return_value = None  # SQL engine parameterized lookup yields nothing
 		frappe.db.get_single_value.return_value = "actual_real_token"
 
-		resp = webhook.handler()
+		with patch("frappe.get_single", return_value={"webhook_verify_token": "actual_real_token"}):
+			resp = webhook.handler()
 		self.assertIsInstance(resp, Response)
 		self.assertEqual(resp.status_code, 403)
 		self.assertIn("mismatch", resp.get_data(as_text=True))
@@ -536,7 +529,7 @@ class TestRepositoryStatusTransitionsAdversarial(unittest.TestCase):
 			"MSG-001" if fieldname == "name" or (isinstance(name_or_filters, dict) and "message_id" in name_or_filters) else "Sent"
 		)
 
-		with patch("frappe.publish_realtime") as mock_realtime:
+		with patch("nudg.integrations.repository.message_repo.publish_account_event") as mock_realtime:
 			err_data = [{"code": 131026, "title": "Message undeliverable"}]
 			updated = DeskMessageRepository.update_message_status(
 				"wamid.123",

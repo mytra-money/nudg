@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
-import { Alert, Badge, Button, Checkbox, Dialog, dialog, FormControl, TabButtons, TextInput, toast } from 'frappe-ui'
+import { Alert, Avatar, Badge, Button, Checkbox, Dialog, dialog, FormControl, TabButtons, TextInput, toast } from 'frappe-ui'
 import { NumberCard } from 'frappe-ui/charts'
+import AccountSelect from '@/components/AccountSelect.vue'
 import DeskCard from '@/components/desk/DeskCard.vue'
 import DeskEmpty from '@/components/desk/DeskEmpty.vue'
 import DeskPage from '@/components/desk/DeskPage.vue'
 import DeskSplit from '@/components/desk/DeskSplit.vue'
-import { errorText, formatDay, initials } from '@/utils/format'
+import { formatDay } from '@/utils/format'
+import { errorText, formatErrorMessage } from '@/utils/errors'
 import { displayTitle } from '@/utils/titles'
-import { formatErrorMessage } from '@/utils/errors'
 import { createUtmCampaign, createWhatsappSchedule, deleteCampaign, deleteUtmCampaign, getCampaign, getUtmCampaign, listBulkResults, listCampaigns, listRecipientLists, listRecipientProfiles, listUtmCampaigns, runCampaign, updateUtmCampaign, updateWhatsappSchedule } from '@/services/catalogApi'
 import { isManager, useDesk } from '@/stores/desk'
-import { accountArg } from '@/utils/accountSelection'
+import { accountArg, accountSelectOptions, initialCreateAccount } from '@/utils/accountSelection'
 
 const desk = useDesk()
 const live = Boolean(window.csrf_token)
@@ -157,11 +158,12 @@ const sampleCampaigns: any[] = [
 ]
 
 const currentAccount = computed(() => accountArg(desk.account.value) || '')
+const accountOptions = computed(() => accountSelectOptions(desk.inbox.value?.accounts || []))
 
 function forAccount<T extends { whatsapp_account?: string }>(list: T[]): T[] {
   const account = currentAccount.value
   if (!account) return list
-  return list.filter((row) => !row.whatsapp_account || row.whatsapp_account === account)
+  return list.filter((row) => row.whatsapp_account === account)
 }
 
 const demoCampaigns = ref<any[]>([...sampleCampaigns])
@@ -206,7 +208,12 @@ function loadSample() {
   selectedCampaign.value = utmCampaigns.value.find((row) => row.name === selectedCampaign.value?.name) || utmCampaigns.value[0] || null
 }
 
+let listRequest = 0
+let detailRequest = 0
+
 async function load() {
+  const request = ++listRequest
+  const account = currentAccount.value || undefined
   loading.value = true
   error.value = null
   try {
@@ -214,43 +221,38 @@ async function load() {
       loadSample()
       return
     }
-    const account = currentAccount.value || undefined
-    recipientLists.value = (await listRecipientLists(account).catch(() => [])) || []
-    profiles.value = (await listRecipientProfiles(account).catch(() => [])) || []
-    utmCampaigns.value = (await listUtmCampaigns(account).catch(() => [])) || []
-    selectedCampaign.value = utmCampaigns.value.find((row) => row.name === selectedCampaign.value?.name) || utmCampaigns.value[0] || null
-    bulkRows.value = (await listBulkResults(account).catch(() => [])) || []
-    const result = await listCampaigns(account)
-    rows.value = result || []
-    const current = selected.value && rows.value.find((row) => row.name === selected.value.name)
-    if (current) {
-      selected.value = await getCampaign(current.name).catch(() => current)
-    } else {
-      selected.value = rows.value[0] || null
-    }
+    const [audiences, contacts, campaigns, results, schedules] = await Promise.all([
+      listRecipientLists(account).catch(() => []),
+      listRecipientProfiles(account).catch(() => []),
+      listUtmCampaigns(account).catch(() => []),
+      listBulkResults(account).catch(() => []),
+      listCampaigns(account),
+    ])
+    if (request !== listRequest) return
+    recipientLists.value = forAccount(audiences || [])
+    profiles.value = forAccount(contacts || [])
+    utmCampaigns.value = forAccount(campaigns || [])
+    bulkRows.value = forAccount(results || [])
+    rows.value = forAccount(schedules || [])
+    selectedCampaign.value = utmCampaigns.value.find((row) => row.name === selectedCampaign.value?.name) ||
+      utmCampaigns.value[0] || null
+    selected.value = rows.value.find((row) => row.name === selected.value?.name) || rows.value[0] || null
+    if (selected.value && showDetail.value) await open(selected.value)
   } catch (caught) {
-    if (!live) {
-      loadSample()
-    } else {
-      error.value = errorText(caught)
-    }
+    if (request === listRequest) error.value = errorText(caught)
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
 async function open(row: any) {
+  if (!forAccount([row]).length) return
+  const request = ++detailRequest
   showDetail.value = true
-  try {
-    if (!live) {
-      const found = sampleCampaigns.find((c) => c.name === row.name)
-      selected.value = found || row
-      return
-    }
-    selected.value = await getCampaign(row.name)
-  } catch (caught) {
-    selected.value = row
-  }
+  selected.value = row
+  if (!live) return
+  const detail = await getCampaign(row.name).catch(() => row)
+  if (request === detailRequest && forAccount([detail]).length) selected.value = detail
 }
 
 async function run(name: string) {
@@ -283,8 +285,11 @@ const currentAccountLabel = computed(() => {
   return match?.account_name || currentAccount.value
 })
 
+const scheduleAccount = computed(() => form.value.whatsapp_account || currentAccount.value)
+const campaignModalAccount = computed(() => campaignForm.value.whatsapp_account || currentAccount.value)
+
 const templateOptions = computed(() => {
-  const account = currentAccount.value
+  const account = campaignEditorOpen.value ? campaignModalAccount.value : scheduleAccount.value
   return (desk.inbox.value?.templates || [])
     .filter((row) => Boolean(account) && row.whatsapp_account === account)
     .map((row) => ({
@@ -294,7 +299,7 @@ const templateOptions = computed(() => {
 })
 
 const recipientListOptions = computed(() => {
-  const account = currentAccount.value
+  const account = scheduleAccount.value
   return recipientLists.value
     .filter((row) => Boolean(account) && (!row.whatsapp_account || row.whatsapp_account === account))
     .map((row) => ({
@@ -304,7 +309,7 @@ const recipientListOptions = computed(() => {
 })
 
 const profileOptions = computed(() => {
-  const account = currentAccount.value
+  const account = scheduleAccount.value
   return profiles.value
     .filter((row) => Boolean(account) && (!row.whatsapp_account || row.whatsapp_account === account))
     .map((row) => ({
@@ -336,7 +341,7 @@ function blankForm() {
   return {
     name: '',
     description: '',
-    whatsapp_account: currentAccount.value,
+    whatsapp_account: initialCreateAccount(desk.inbox.value?.accounts || [], currentAccount.value),
     schedule_for: 'Campaign',
     campaign: utmCampaigns.value[0]?.name || '',
     recipient_type: 'WA Recipient List',
@@ -462,9 +467,8 @@ function removeCampaign() {
 }
 
 async function saveCampaign() {
-  form.value.whatsapp_account = currentAccount.value
   if (!form.value.whatsapp_account) {
-    toast.error('Select a WhatsApp number in the top bar first.')
+    toast.error('Select a WhatsApp account.')
     return
   }
   const templateMode = form.value.schedule_for === 'Template'
@@ -577,7 +581,7 @@ async function saveCampaign() {
 
 // Top KPI metrics
 const campaignOptions = computed(() => {
-  const account = currentAccount.value
+  const account = scheduleAccount.value
   return utmCampaigns.value
     .filter((row) => Boolean(account) && row.whatsapp_account === account)
     .map((row) => ({
@@ -603,7 +607,7 @@ function blankCampaignForm() {
   return {
     name: '',
     description: '',
-    whatsapp_account: currentAccount.value,
+    whatsapp_account: initialCreateAccount(desk.inbox.value?.accounts || [], currentAccount.value),
     schedules: [blankScheduleRow()],
   }
 }
@@ -665,9 +669,8 @@ async function editCampaign(row: any) {
 }
 
 async function saveUtmCampaign() {
-  campaignForm.value.whatsapp_account = currentAccount.value
   if (!campaignForm.value.whatsapp_account) {
-    toast.error('Select a WhatsApp number in the top bar first.')
+    toast.error('Select a WhatsApp account.')
     return
   }
   const name = campaignForm.value.name.trim()
@@ -694,7 +697,7 @@ async function saveUtmCampaign() {
         name: campaignEditorMode.value === 'edit' ? editingCampaign.value : name,
         campaign_name: name,
         description: campaignForm.value.description.trim(),
-        whatsapp_account: currentAccount.value,
+        whatsapp_account: campaignForm.value.whatsapp_account,
         template: schedules[0].whatsapp_template,
         whatsapp_template: schedules[0].whatsapp_template,
         send_after_days: Math.max(...schedules.map((row) => row.send_after_days)),
@@ -711,13 +714,13 @@ async function saveUtmCampaign() {
             name: editingCampaign.value,
             campaign_name: name,
             campaign_description: campaignForm.value.description.trim(),
-            whatsapp_account: currentAccount.value || undefined,
+            whatsapp_account: campaignForm.value.whatsapp_account || undefined,
             schedules,
           })
         : await createUtmCampaign({
             name,
             campaign_description: campaignForm.value.description.trim(),
-            whatsapp_account: currentAccount.value || undefined,
+            whatsapp_account: campaignForm.value.whatsapp_account || undefined,
             schedules,
           })
     campaignEditorOpen.value = false
@@ -791,7 +794,22 @@ onMounted(() => {
 
 watch(
   () => desk.account.value,
-  () => void load(),
+  () => {
+    detailRequest++
+    rows.value = []
+    utmCampaigns.value = []
+    bulkRows.value = []
+    profiles.value = []
+    recipientLists.value = []
+    selected.value = null
+    selectedCampaign.value = null
+    showDetail.value = false
+    editorOpen.value = false
+    campaignEditorOpen.value = false
+    confirmRunOpen.value = false
+    void load()
+  },
+  { flush: 'sync' },
 )
 </script>
 
@@ -809,6 +827,9 @@ watch(
           variant="underline"
           @update:model-value="setTab"
         />
+        <div class="w-40 shrink-0">
+          <AccountSelect inline />
+        </div>
         <div class="flex items-center justify-end gap-2">
           <Button
             variant="subtle"
@@ -826,39 +847,39 @@ watch(
 
     <div v-if="tab === 'campaigns'" class="min-h-0 flex-1 overflow-y-auto p-4">
       <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-3">
-        <NumberCard title="Campaigns" :value="utmCampaigns.length" color="#374151" delta-caption="template and send-after" />
-        <NumberCard title="Schedules" :value="rows.length" color="#047857" delta-caption="audiences waiting to send" />
-        <NumberCard title="Sent" :value="bulkSent" color="#047857" delta-caption="from bulk messages" />
+        <NumberCard title="Campaigns" :value="utmCampaigns.length" color="var(--ink-gray-9)" delta-caption="template and send-after" />
+        <NumberCard title="Schedules" :value="rows.length" color="var(--ink-green-7)" delta-caption="audiences waiting to send" />
+        <NumberCard title="Sent" :value="bulkSent" color="var(--ink-green-7)" delta-caption="from bulk messages" />
       </div>
       <DeskEmpty v-if="loading && !utmCampaigns.length" kind="loading" title="Loading campaigns…" />
       <DeskEmpty v-else-if="!utmCampaigns.length" kind="empty" title="No campaigns yet" description="A campaign stores the WhatsApp template and how many days after the start it sends. The audience and the clock live on a schedule.">
         <Button v-if="isManager" variant="solid" theme="green" label="New campaign" icon-left="lucide-plus" @click="startCampaign()" class="mt-4"/>
       </DeskEmpty>
       <div v-else class="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        <button
+        <DeskCard
           v-for="row in utmCampaigns"
           :key="row.name"
-          type="button"
-          class="rounded-xl border border-outline-gray-2 bg-surface-base p-4 text-left hover:border-outline-green-3"
-          @click="isManager && editCampaign(row)"
+          as="article"
+          class="flex flex-col"
         >
           <p class="font-semibold text-ink-gray-9">{{ displayTitle(row.campaign_name) || 'Campaign' }}</p>
           <p class="mt-1 text-xs text-ink-gray-5">{{ displayTitle(row.account_label, row.whatsapp_account) || 'No account' }}</p>
           <p class="mt-3 text-sm text-ink-gray-8">{{ displayTitle(row.template_label, row.template, row.whatsapp_template) || 'No template' }}</p>
           <p class="mt-1 text-xs text-ink-gray-5">Sends {{ row.send_after_days || 0 }} day(s) after the schedule starts</p>
-          <div class="mt-3 flex justify-end">
-            <Button variant="ghost" size="sm" theme="red" label="Delete" @click.stop="removeUtmCampaign(row)" />
+          <div v-if="isManager" class="mt-auto flex flex-wrap justify-end gap-2 pt-3">
+            <Button variant="ghost" size="sm" theme="red" label="Delete" @click="removeUtmCampaign(row)" />
+            <Button variant="outline" size="sm" label="Edit" @click="editCampaign(row)" />
           </div>
-        </button>
+        </DeskCard>
       </div>
     </div>
 
     <div v-else-if="tab === 'results'" class="min-h-0 flex-1 overflow-y-auto p-4">
       <div class="mb-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <NumberCard title="Bulk messages" :value="bulkRows.length" color="#374151" delta-caption="one per send day" />
-        <NumberCard title="Recipients" :value="bulkRecipients" color="#047857" delta-caption="subscribed rows only" />
-        <NumberCard title="Sent" :value="bulkSent" color="#047857" delta-caption="delivered to WhatsApp" />
-        <NumberCard title="Failed" :value="bulkFailed" color="#B91C1C" delta-caption="not accepted" />
+        <NumberCard title="Bulk messages" :value="bulkRows.length" color="var(--ink-gray-9)" delta-caption="one per send day" />
+        <NumberCard title="Recipients" :value="bulkRecipients" color="var(--ink-green-7)" delta-caption="subscribed rows only" />
+        <NumberCard title="Sent" :value="bulkSent" color="var(--ink-green-7)" delta-caption="delivered to WhatsApp" />
+        <NumberCard title="Failed" :value="bulkFailed" color="var(--ink-red-7)" delta-caption="not accepted" />
       </div>
       <DeskEmpty v-if="loading && !bulkRows.length" kind="loading" title="Loading results…" />
       <DeskEmpty v-else-if="!bulkRows.length" kind="empty" title="No bulk messages yet" description="When a schedule reaches its start date and trigger time, one bulk message is created and each subscribed recipient is sent individually." />
@@ -877,8 +898,8 @@ watch(
           </div>
           <div class="flex gap-6 text-xs text-ink-gray-7">
             <span><strong class="text-ink-gray-9">{{ row.recipient_count || 0 }}</strong> recipients</span>
-            <span><strong class="text-emerald-700">{{ row.sent_count || 0 }}</strong> sent</span>
-            <span><strong class="text-red-700">{{ row.failed_count || 0 }}</strong> failed</span>
+            <span><strong class="text-ink-green-8">{{ row.sent_count || 0 }}</strong> sent</span>
+            <span><strong class="text-ink-red-8">{{ row.failed_count || 0 }}</strong> failed</span>
           </div>
         </li>
       </ul>
@@ -886,10 +907,10 @@ watch(
 
     <template v-else>
     <div class="hidden shrink-0 grid-cols-2 gap-3 border-b border-outline-gray-2 px-4 py-3 sm:grid sm:grid-cols-4">
-      <NumberCard title="Schedules" :value="totalCampaignsCount" color="#374151" delta-caption="whatsapp campaigns" />
-      <NumberCard title="Recipients" :value="totalRecipients" color="#047857" delta-caption="including unsubscribed" />
-      <NumberCard title="Sent" :value="totalSent" color="#047857" delta-caption="from bulk messages" />
-      <NumberCard title="Failed" :value="totalFailed" color="#B91C1C" delta-caption="from bulk messages" />
+      <NumberCard title="Schedules" :value="totalCampaignsCount" color="var(--ink-gray-9)" delta-caption="whatsapp campaigns" />
+      <NumberCard title="Recipients" :value="totalRecipients" color="var(--ink-green-7)" delta-caption="including unsubscribed" />
+      <NumberCard title="Sent" :value="totalSent" color="var(--ink-green-7)" delta-caption="from bulk messages" />
+      <NumberCard title="Failed" :value="totalFailed" color="var(--ink-red-7)" delta-caption="from bulk messages" />
     </div>
     <!-- Content State Handlers -->
     <DeskEmpty v-if="loading && !rows.length" kind="loading" title="Loading schedules…" />
@@ -949,9 +970,10 @@ watch(
             class="flex w-full flex-col gap-2 p-3.5 text-left transition-all hover:bg-surface-gray-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-outline-green-3"
             :class="
               selected?.name === row.name
-                ? 'border-l-4 border-l-green-700 bg-teal-50/70 shadow-2xs'
+                ? 'border-l-4 border-l-outline-green-6 bg-surface-green-1'
                 : 'border-l-4 border-l-transparent'
             "
+            :aria-pressed="selected?.name === row.name"
             @click="open(row)"
           >
             <div class="flex items-start justify-between gap-2">
@@ -979,7 +1001,7 @@ watch(
             <div class="mt-1 flex items-center justify-between text-[11px] text-ink-gray-5 bg-surface-gray-1/80 rounded px-2 py-1">
               <span class="truncate">{{ displayTitle(row.recipient_label, row.recipient) || 'No audience' }}</span>
               <span>Sent: <strong class="text-ink-gray-8">{{ row.sent_count || 0 }}</strong></span>
-              <span v-if="row.failed_count" class="text-red-600 font-semibold">
+              <span v-if="row.failed_count" class="text-ink-red-7 font-semibold">
                 {{ row.failed_count }} fail
               </span>
             </div>
@@ -1069,11 +1091,11 @@ watch(
               </DeskCard>
               <DeskCard as="div" :padding="false" class="p-3.5">
                 <span class="text-xs font-medium text-ink-gray-5">Sent</span>
-                <p class="mt-1 text-2xl font-bold text-emerald-700">{{ selected.sent_count || 0 }}</p>
+                <p class="mt-1 text-2xl font-bold text-ink-green-8">{{ selected.sent_count || 0 }}</p>
               </DeskCard>
               <DeskCard as="div" :padding="false" class="p-3.5">
                 <span class="text-xs font-medium text-ink-gray-5">Failed</span>
-                <p class="mt-1 text-2xl font-bold" :class="selected.failed_count ? 'text-red-700' : 'text-ink-gray-5'">
+                <p class="mt-1 text-2xl font-bold" :class="selected.failed_count ? 'text-ink-red-8' : 'text-ink-gray-5'">
                   {{ selected.failed_count || 0 }}
                 </p>
               </DeskCard>
@@ -1104,9 +1126,7 @@ watch(
                   class="flex items-center justify-between p-3 hover:bg-surface-gray-1 transition-colors"
                 >
                   <div class="flex items-center gap-3 min-w-0">
-                    <span class="grid size-8 shrink-0 place-items-center rounded-full bg-teal-100 text-[11px] font-bold text-ink-green-7">
-                      {{ initials(rec.profile || rec.phone_number) }}
-                    </span>
+                    <Avatar :label="rec.profile || rec.phone_number" size="lg" class="shrink-0" />
                     <div class="min-w-0">
                       <p class="font-semibold text-ink-gray-9 truncate">
                         {{ rec.profile || rec.phone_number }}
@@ -1115,7 +1135,7 @@ watch(
                         {{ rec.phone_number || rec.profile }}
                       </p>
                       <p v-if="rec.unsubscribed" class="text-[11px] text-ink-gray-6">Unsubscribed</p>
-                      <p v-if="rec.error_message" class="text-[11px] text-red-600 mt-0.5">
+                      <p v-if="rec.error_message" class="text-[11px] text-ink-red-7 mt-0.5">
                         {{ formatErrorMessage(rec.error_message) }}
                       </p>
                     </div>
@@ -1133,7 +1153,7 @@ watch(
         <!-- Empty Canvas when no campaign is selected -->
         <div v-else class="grid flex-1 place-items-center p-8 text-center text-xs text-ink-gray-5">
           <div class="max-w-sm space-y-3">
-            <div class="mx-auto grid size-12 place-items-center rounded-xl bg-teal-50 text-ink-green-7">
+            <div class="mx-auto grid size-12 place-items-center rounded-xl bg-surface-green-1 text-ink-green-7">
               <span class="lucide-megaphone size-6" />
             </div>
             <p class="text-sm font-semibold text-ink-gray-9">Select a schedule</p>
@@ -1149,6 +1169,15 @@ watch(
 
     <Dialog v-model="editorOpen" :title="editorMode === 'edit' ? 'Edit schedule' : 'New schedule'">
       <div class="space-y-3 py-1 text-sm">
+        <FormControl
+          v-model="form.whatsapp_account"
+          type="select"
+          label="WhatsApp account"
+          :options="accountOptions"
+          placeholder="Select WhatsApp account"
+          required
+          :disabled="editorMode === 'edit' || Boolean(currentAccount) || accountOptions.length <= 1"
+        />
         <FormControl
           :model-value="form.schedule_for"
           type="select"
@@ -1170,9 +1199,6 @@ watch(
           label="Campaign"
           :options="campaignOptions"
         />
-        <p class="text-xs text-ink-gray-5">
-          WhatsApp account: {{ displayTitle(currentAccountLabel) || 'Select a number in the top bar' }}
-        </p>
         <FormControl
           :model-value="form.recipient_type"
           type="select"
@@ -1186,20 +1212,16 @@ watch(
           :label="form.recipient_type === 'WA Profile' ? 'Profile' : 'Recipient list'"
           :options="recipientOptions"
         />
-        <div class="grid grid-cols-3 gap-3">
+        <div class="grid gap-3 sm:grid-cols-3">
           <FormControl v-model="form.start_date" type="date" label="Start date" />
           <FormControl :model-value="previewEnd" type="date" label="End date" disabled />
           <FormControl v-model="form.trigger_time" type="time" label="Trigger time" />
         </div>
-        <label class="flex items-start gap-2 text-sm text-ink-gray-8">
-          <Checkbox v-model="form.stop_on_reply" class="mt-0.5" />
-          <span>
-            <span class="font-medium">Stop on customer reply</span>
-            <span class="mt-0.5 block text-xs text-ink-gray-5">
-              After a step is sent, any reply ticks Unsubscribed for that phone on this campaign and on the recipient list. Later messages are skipped. Nothing is sent back to the customer.
-            </span>
-          </span>
-        </label>
+        <Checkbox
+          v-model="form.stop_on_reply"
+          label="Stop on customer reply"
+          description="After a step is sent, a reply unsubscribes the number from this campaign and its recipient list. Later messages are skipped."
+        />
       </div>
       <template #actions>
         <div class="flex justify-end gap-2">
@@ -1211,11 +1233,17 @@ watch(
 
     <Dialog v-model="campaignEditorOpen" :title="campaignEditorMode === 'edit' ? 'Edit campaign' : 'New campaign'" size="lg">
       <div class="space-y-3 py-1 text-sm">
+        <FormControl
+          v-model="campaignForm.whatsapp_account"
+          type="select"
+          label="WhatsApp account"
+          :options="accountOptions"
+          placeholder="Select WhatsApp account"
+          required
+          :disabled="campaignEditorMode === 'edit' || Boolean(currentAccount) || accountOptions.length <= 1"
+        />
         <FormControl v-model="campaignForm.name" type="text" label="Name" placeholder="Festive allocation" required />
         <FormControl v-model="campaignForm.description" type="textarea" label="Description" :rows="3" />
-        <p class="text-xs text-ink-gray-5">
-          WhatsApp account: {{ displayTitle(currentAccountLabel) || 'Select a number in the top bar' }}
-        </p>
         <div class="space-y-2">
           <p class="text-sm font-medium text-ink-gray-8">Templates</p>
           <div class="overflow-hidden rounded-lg border border-outline-gray-2">
@@ -1260,9 +1288,9 @@ watch(
     <!-- Confirm Run Campaign Dialog -->
     <Dialog v-model="confirmRunOpen" title="Create bulk message" size="lg">
       <div v-if="selected" class="space-y-4 py-2 text-xs">
-        <div class="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-amber-900 leading-relaxed">
+        <div class="rounded-xl border border-outline-amber-3 bg-surface-amber-1 p-3.5 text-ink-amber-10 leading-relaxed">
           <p class="font-bold flex items-center gap-1.5">
-            <span class="lucide-alert-triangle size-4 text-amber-600" /> Confirm Outbound Send
+            <span class="lucide-alert-triangle size-4 text-ink-amber-7" /> Confirm Outbound Send
           </p>
           <p class="mt-1">
             This creates one bulk message for <strong>{{ displayTitle(selected.campaign_name) || 'this schedule' }}</strong> on <strong>{{ displayTitle(selected.account_label, selected.whatsapp_account) || 'the WhatsApp account' }}</strong>. Each subscribed recipient is sent individually. Unsubscribed numbers are left out.

@@ -10,15 +10,8 @@ class WAChatbot(Document):
 	def validate(self):
 		if not self.whatsapp_account:
 			frappe.throw(_("Select the WhatsApp account this chatbot answers."))
-		if self.enable_ai:
-			if not self.ai_provider:
-				frappe.throw(_("Select an AI provider when AI is enabled."))
-			if not self.get("ai_api_key"):
-				frappe.throw(_("Enter an API key when AI is enabled."))
 		if self.business_hours_only and not self.business_hours:
 			frappe.throw(_("Add business hours for at least one day."))
-		if self.ai_temperature not in (None, "") and (float(self.ai_temperature) < 0 or float(self.ai_temperature) > 1):
-			frappe.throw(_("AI temperature must be between 0 and 1."))
 
 	@frappe.whitelist()
 	def populate_default_business_hours(self):

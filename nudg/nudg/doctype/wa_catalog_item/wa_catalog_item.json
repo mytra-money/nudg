@@ -6,7 +6,7 @@
  "engine": "InnoDB",
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-23 11:30:00.000000",
+ "modified": "2026-12-05 15:30:00.000000",
  "modified_by": "Administrator",
  "module": "Nudg",
  "name": "WA Catalog Item",
@@ -43,7 +43,7 @@
  "track_changes": 1,
  "autoname": "hash",
  "title_field": "item_name",
- "search_fields": "item_name,sku,whatsapp_account",
+ "search_fields": "item_name,sku,meta_retailer_id,whatsapp_account",
  "fields": [
   {
    "fieldname": "catalog",
@@ -77,6 +77,13 @@
    "in_list_view": 1
   },
   {
+   "fieldname": "meta_retailer_id",
+   "fieldtype": "Data",
+   "label": "Retailer ID",
+   "description": "Content ID of the product in Meta Commerce Manager. Defaults to the SKU. WhatsApp sends and receives products by this id.",
+   "search_index": 1
+  },
+  {
    "fieldname": "sku",
    "fieldtype": "Data",
    "label": "SKU",
@@ -84,22 +91,20 @@
   },
   {
    "fieldname": "section_pricing",
-   "fieldtype": "Section Break"
-  },
-  {
-   "fieldname": "description",
-   "fieldtype": "Small Text",
-   "label": "Description"
+   "fieldtype": "Section Break",
+   "label": "Price and Stock"
   },
   {
    "fieldname": "price",
    "fieldtype": "Currency",
    "label": "Price",
+   "options": "currency",
    "in_list_view": 1
   },
   {
    "fieldname": "currency",
-   "fieldtype": "Data",
+   "fieldtype": "Link",
+   "options": "Currency",
    "label": "Currency",
    "default": "INR"
   },
@@ -108,14 +113,23 @@
    "fieldtype": "Column Break"
   },
   {
-   "fieldname": "image",
-   "fieldtype": "Attach Image",
-   "label": "Image"
+   "fieldname": "availability",
+   "fieldtype": "Select",
+   "label": "Availability",
+   "options": "in stock\nout of stock\npreorder\navailable for order\ndiscontinued",
+   "default": "in stock"
   },
   {
-   "fieldname": "meta_retailer_id",
+   "fieldname": "condition",
+   "fieldtype": "Select",
+   "label": "Condition",
+   "options": "new\nrefurbished\nused",
+   "default": "new"
+  },
+  {
+   "fieldname": "brand",
    "fieldtype": "Data",
-   "label": "Meta Retailer ID"
+   "label": "Brand"
   },
   {
    "fieldname": "status",
@@ -124,7 +138,8 @@
    "options": "Active\nInactive",
    "default": "Active",
    "reqd": 1,
-   "in_list_view": 1
+   "in_list_view": 1,
+   "description": "Inactive products stay in the Meta catalog but are hidden from customers."
   },
   {
    "fieldname": "sort_order",
@@ -134,7 +149,73 @@
   },
   {
    "fieldname": "section_detail",
-   "fieldtype": "Section Break"
+   "fieldtype": "Section Break",
+   "label": "Details"
+  },
+  {
+   "fieldname": "description",
+   "fieldtype": "Small Text",
+   "label": "Description"
+  },
+  {
+   "fieldname": "product_url",
+   "fieldtype": "Data",
+   "options": "URL",
+   "label": "Product URL",
+   "description": "Page for this product on your website. Meta requires a link, so the site URL is sent when this is empty."
+  },
+  {
+   "fieldname": "column_break_media",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "image",
+   "fieldtype": "Attach Image",
+   "label": "Image"
+  },
+  {
+   "fieldname": "image_url",
+   "fieldtype": "Data",
+   "options": "URL",
+   "label": "Image URL",
+   "description": "Public image link Meta downloads. Filled from Meta on sync, or from a public attached image."
+  },
+  {
+   "fieldname": "section_meta",
+   "fieldtype": "Section Break",
+   "label": "Meta Sync"
+  },
+  {
+   "fieldname": "meta_product_id",
+   "fieldtype": "Data",
+   "label": "Meta Product ID",
+   "read_only": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "sync_status",
+   "fieldtype": "Select",
+   "label": "Sync Status",
+   "options": "Not Synced\nSynced\nError\nRemoved from Meta",
+   "default": "Not Synced",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "column_break_meta",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "last_synced_on",
+   "fieldtype": "Datetime",
+   "label": "Last Synced On",
+   "read_only": 1
+  },
+  {
+   "fieldname": "sync_error",
+   "fieldtype": "Small Text",
+   "label": "Sync Error",
+   "read_only": 1
   }
  ],
  "field_order": [
@@ -142,16 +223,28 @@
   "whatsapp_account",
   "column_break_item",
   "item_name",
+  "meta_retailer_id",
   "sku",
   "section_pricing",
   "price",
   "currency",
   "column_break_pricing",
+  "availability",
+  "condition",
+  "brand",
   "status",
   "sort_order",
   "section_detail",
   "description",
+  "product_url",
+  "column_break_media",
   "image",
-  "meta_retailer_id"
+  "image_url",
+  "section_meta",
+  "meta_product_id",
+  "sync_status",
+  "column_break_meta",
+  "last_synced_on",
+  "sync_error"
  ]
 }

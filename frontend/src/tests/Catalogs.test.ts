@@ -31,12 +31,14 @@ describe('CatalogsView', () => {
 
     // Page title lives in AppShell; the view owns badges + catalog content.
     expect(wrapper.text()).toContain('Sundarban Signature Spices')
-    // Only the navbar number's catalogs are listed (demo default is Sundarban Sales).
-    expect(wrapper.text()).not.toContain('Festive Hampers & Spice Trunks')
+    // Demo mode defaults to All Accounts, so catalogs from all demo numbers are visible.
+    expect(wrapper.text()).toContain('Festive Hampers & Spice Trunks')
     expect(wrapper.text()).toContain('Royal Green Cardamom')
     expect(wrapper.text()).toContain('Tellicherry Black Pepper')
-    expect(wrapper.text()).toContain("Couldn't sync catalog")
-    expect(wrapper.text()).not.toContain('Meta Commerce Manager Active')
+    expect(wrapper.text()).toContain('Connected to WhatsApp')
+    expect(wrapper.text()).toContain('Pull from Meta')
+    expect(wrapper.text()).not.toContain("Couldn't sync catalog")
+    expect(wrapper.text()).not.toContain('sync is not enabled')
   })
 
   it('filters product items by search query', async () => {

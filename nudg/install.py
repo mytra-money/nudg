@@ -14,6 +14,10 @@ GRANTS = {
 	"WA Message": ("read", "write", "create", "report", "print", "email"),
 	"WA Profile": ("read", "write", "create", "report"),
 	"WA Template": ("read", "write", "create", "report"),
+	"Nudg Inbox": ("read", "report"),
+	"Nudg Company": ("read", "report"),
+	"Nudg Conversation": ("read", "write", "create", "report"),
+	"Nudg Message": ("read", "write", "create", "report"),
 }
 
 DESK_GRANTS = {
@@ -37,10 +41,14 @@ AGENT_LOCKED = (
 	"WA Recipient List",
 	"WA Chatbot",
 	"WA Keyword Reply",
-	"WA AI Context",
 )
 
 MANAGER_GRANTS = {
+	"Nudg Inbox": ("read", "write", "create", "delete", "report", "print"),
+	"Nudg Company": ("read", "write", "create", "report", "print"),
+	"Nudg Conversation": ("read", "write", "create", "delete", "report", "print"),
+	"Nudg Message": ("read", "write", "create", "delete", "report", "print"),
+	"Nudg External Site": ("read", "write", "create", "delete", "report", "print"),
 	"WA Account": ("read", "write", "create", "report", "print"),
 	"UTM Campaign": ("read", "write", "create", "delete", "report", "print"),
 	"WA Quick Reply": ("read", "write", "create", "delete", "report", "print"),
@@ -53,7 +61,6 @@ MANAGER_GRANTS = {
 	"WA Keyword Reply": ("read", "write", "create", "delete", "report", "print"),
 	"WA Chatbot Session": ("read", "write", "delete", "report", "print"),
 	"WA Agent Transfer": ("read", "write", "create", "delete", "report", "print"),
-	"WA AI Context": ("read", "write", "create", "delete", "report", "print"),
 }
 
 
@@ -109,6 +116,9 @@ def ensure_performance_indexes() -> None:
 		("WA Message", ["message_id"], "nudg_message_id_idx"),
 		("WA Message", ["to", "creation"], "nudg_message_to_creation_idx"),
 		("WA Message", ["direction", "status", "creation"], "nudg_message_stuck_idx"),
+		("Nudg Message", ["conversation", "creation"], "nudg_msg_conv_creation_idx"),
+		("Nudg Message", ["conversation", "is_private", "creation"], "nudg_msg_conv_priv_creation_idx"),
+		("Nudg Conversation", ["inbox", "source_id"], "nudg_conv_inbox_source_idx"),
 	)
 	for doctype, fields, index_name in specs:
 		try:
@@ -153,104 +163,52 @@ def _ensure_desk_modules():
 	ensure_module_access()
 
 
+STALE_ACCOUNT_SITE_FIELDS = (
+	"connected_site_tab",
+	"erp_site_name",
+	"erp_status",
+	"erp_site_url",
+	"erp_remote_user",
+	"erp_connected_app",
+	"erp_oauth_user",
+	"erp_credentials_col",
+	"erp_api_key",
+	"erp_api_secret",
+	"erp_inbound_secret",
+	"erp_last_error",
+)
+
+
 def account_site_fields() -> list[dict]:
-	"""Connected ERPNext site, stored on the WhatsApp account."""
+	"""Nudg Company link stored on the WhatsApp account."""
 	return [
 		{
-			"fieldname": "connected_site_tab",
-			"label": "Connected Site",
-			"fieldtype": "Tab Break",
-			"insert_after": "coexistence_error",
-		},
-		{
-			"fieldname": "erp_site_name",
-			"label": "Site Name",
-			"fieldtype": "Data",
-			"insert_after": "connected_site_tab",
-			"in_list_view": 1,
-		},
-		{
-			"fieldname": "erp_status",
-			"label": "Site Status",
-			"fieldtype": "Select",
-			"options": "Pending\nConnected\nDisabled\nError",
-			"default": "Pending",
-			"insert_after": "erp_site_name",
-			"in_list_view": 1,
-			"description": "Set when the site is checked. Connected means the API user can use WA Account. Error means the site or API could not be used.",
-		},
-		{
-			"fieldname": "erp_site_url",
-			"label": "Site URL",
-			"fieldtype": "Data",
-			"length": 300,
-			"insert_after": "erp_status",
-		},
-		{
-			"fieldname": "erp_remote_user",
-			"label": "Remote User",
-			"fieldtype": "Data",
-			"read_only": 1,
-			"insert_after": "erp_site_url",
-		},
-		{
-			"fieldname": "erp_connected_app",
-			"label": "Connected App",
+			"fieldname": "nudg_company",
+			"label": "Nudg Company",
 			"fieldtype": "Link",
-			"options": "Connected App",
-			"read_only": 1,
-			"insert_after": "erp_remote_user",
-		},
-		{
-			"fieldname": "erp_oauth_user",
-			"label": "OAuth User",
-			"fieldtype": "Link",
-			"options": "User",
-			"read_only": 1,
-			"insert_after": "erp_connected_app",
-		},
-		{
-			"fieldname": "erp_credentials_col",
-			"fieldtype": "Column Break",
-			"insert_after": "erp_oauth_user",
-		},
-		{
-			"fieldname": "erp_api_key",
-			"label": "API Key",
-			"fieldtype": "Password",
-			"length": 500,
-			"insert_after": "erp_credentials_col",
-			"description": "On save, Nudg signs in with this key and checks that WA Account, WA Profile, and WA Message exist on the site.",
-		},
-		{
-			"fieldname": "erp_api_secret",
-			"label": "API Secret",
-			"fieldtype": "Password",
-			"length": 500,
-			"insert_after": "erp_api_key",
-			"description": "A message lists each check. Fix anything that failed, then save again. Site status becomes Connected or Error.",
-		},
-		{
-			"fieldname": "erp_inbound_secret",
-			"label": "Inbound Secret",
-			"fieldtype": "Password",
-			"read_only": 1,
-			"insert_after": "erp_api_secret",
-			"description": "Nudge generates this and installs it as the ERPNext webhook secret.",
-		},
-		{
-			"fieldname": "erp_last_error",
-			"label": "Last Error",
-			"fieldtype": "Small Text",
-			"read_only": 1,
-			"insert_after": "erp_inbound_secret",
+			"options": "Nudg Company",
+			"insert_after": "account_name",
+			"in_standard_filter": 1,
 		},
 	]
 
 
 def profile_inbox_fields() -> list[dict]:
-	"""No custom inbox columns. Assignment, tags, and notes use Frappe core."""
-	return []
+	"""Record WhatsApp marketing consent on the account's own contact."""
+	return [
+		{
+			"fieldname": "consent_status", "label": "WhatsApp Consent", "fieldtype": "Select",
+			"options": "Pending\nOpted-In\nOpted-Out", "default": "Pending", "insert_after": "status", "read_only": 1,
+		},
+		{
+			"fieldname": "consent_reason", "label": "Consent Source", "fieldtype": "Small Text",
+			"insert_after": "consent_status", "read_only": 1,
+		},
+		{
+			"fieldname": "consent_recorded_at", "label": "Consent Recorded At", "fieldtype": "Datetime",
+			"insert_after": "consent_reason", "read_only": 1,
+		},
+	]
 
 
 def setup_standard_custom_fields():
@@ -321,6 +279,7 @@ def setup_standard_custom_fields():
 		]
 
 	if frappe.db.exists("DocType", "WA Account"):
+		_drop_custom_fields("WA Account", STALE_ACCOUNT_SITE_FIELDS)
 		custom_fields["WA Account"] = [
 			{
 				"fieldname": "is_default",
@@ -456,6 +415,40 @@ def setup_standard_custom_fields():
 			},
 		]
 
+	if frappe.db.exists("DocType", "Contact"):
+		custom_fields["Contact"] = [
+			{
+				"fieldname": "nudg_identifier",
+				"label": "Nudg External Identifier",
+				"fieldtype": "Data",
+				"insert_after": "user",
+			},
+			{
+				"fieldname": "nudg_blocked",
+				"label": "Nudg Blocked",
+				"fieldtype": "Check",
+				"default": "0",
+				"insert_after": "nudg_identifier",
+			},
+		]
+
+	if frappe.db.exists("DocType", "Communication"):
+		custom_fields["Communication"] = [
+			{
+				"fieldname": "nudg_content_type",
+				"label": "Nudg Content Type",
+				"fieldtype": "Data",
+				"default": "text",
+				"insert_after": "communication_medium",
+			},
+			{
+				"fieldname": "nudg_content_attributes",
+				"label": "Nudg Content Attributes",
+				"fieldtype": "JSON",
+				"insert_after": "nudg_content_type",
+			},
+		]
+
 	if frappe.db.exists("DocType", "WA Message"):
 		custom_fields["WA Message"] = [
 			{
@@ -499,8 +492,6 @@ def setup_standard_custom_fields():
 		_drop_custom_fields(
 			"WA Profile",
 			(
-				"consent_status",
-				"consent_reason",
 				"assignee",
 				"assignment_status",
 				"priority",

@@ -10,3 +10,5 @@ nudg.patches.v1_0.drop_obsolete_campaign_fields
 nudg.patches.v1_0.drop_campaign_broadcast_fields
 nudg.patches.v1_0.drop_site_outbox
 nudg.patches.v1_0.catalog_item_account
+nudg.patches.v1_0.catalog_meta_sync
+nudg.patches.v1_0.restrict_site_and_retired_settings
