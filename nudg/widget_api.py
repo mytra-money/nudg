@@ -17,8 +17,9 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import get_datetime, now_datetime
 
 # Per-IP ceilings sized for 120 visitors sharing one connection, with room for
-# reconnects and a three-second polling interval. Each request still validates
-# its widget inbox and, where required, its signed visitor session.
+# reconnects and catch-ups. Live updates arrive over the realtime socket, so a visitor makes
+# a read only on load, on opening the widget and after a lost connection. Each request still
+# validates its widget inbox and, where required, its signed visitor session.
 WIDGET_STARTS_PER_MINUTE = 180
 WIDGET_READS_PER_MINUTE = 3600
 WIDGET_SENDS_PER_MINUTE = 180
@@ -211,6 +212,46 @@ def _publish_unread_reset(conv) -> None:
 			pass
 
 
+def _visitor_room(conv) -> str | None:
+	"""The realtime room only this conversation's visitor knows how to join.
+
+	It is named after the conversation's secret ``pubsub_token``, which is handed to the visitor
+	by the signed-session endpoints and to nobody else.
+	"""
+	token = getattr(conv, "pubsub_token", None)
+	if not token:
+		return None
+	from frappe.realtime import get_task_progress_room
+
+	return get_task_progress_room(token)
+
+
+def _publish_to_visitor(conv, payload: dict[str, Any]) -> None:
+	"""Push an event to the visitor's open widget(s). Public data only, never private notes."""
+	room = _visitor_room(conv)
+	if not room:
+		return
+	try:
+		frappe.publish_realtime("nudg_widget", payload, room=room, after_commit=True)
+	except Exception:
+		pass
+
+
+def _publish_visitor_message(conv, msg_dict: dict[str, Any]) -> None:
+	_publish_to_visitor(conv, {"type": "message", "message": msg_dict})
+
+
+def _publish_visitor_status(conv, status: str | None = None) -> None:
+	_publish_to_visitor(
+		conv,
+		{
+			"type": "status",
+			"status": status or conv.status,
+			"csat_rating": conv.csat_rating,
+		},
+	)
+
+
 @frappe.whitelist(allow_guest=True)
 @rate_limit(limit=WIDGET_STARTS_PER_MINUTE, seconds=60)
 def init_widget(website_token: str) -> dict[str, Any]:
@@ -305,13 +346,17 @@ def get_messages(
 	if after:
 		filters["creation"] = [">", after]
 
+	page_size = min(max(int(limit or 50), 1), 200)
 	rows = frappe.get_all(
 		"Nudg Message",
 		filters=filters,
 		fields=["name", "body", "direction", "sender_name", "content_type", "creation"],
-		order_by="creation asc",
-		limit_page_length=min(int(limit or 50), 200),
+		# A fresh load wants the latest messages; a catch-up wants everything after its cursor.
+		order_by="creation asc" if after else "creation desc",
+		limit_page_length=page_size,
 	)
+	if not after:
+		rows.reverse()
 	contact_email = frappe.db.get_value("Contact", conv.contact, "email_id")
 	return {
 		"messages": [_sanitize_message(r) for r in rows],
@@ -398,6 +443,9 @@ def send_message(
 
 	msg_dict = _sanitize_message(msg_doc.as_dict())
 	_publish_inbox_update(inbox, conv, msg_dict)
+	_publish_visitor_message(conv, msg_dict)
+	if conv_updates.get("status"):
+		_publish_visitor_status(conv)
 
 	return {"message": msg_dict, "pubsub_token": conv.pubsub_token, "status": conv.status}
 
@@ -421,6 +469,7 @@ def submit_csat(
 	if score < 1 or score > 5:
 		frappe.throw(_("Rating must be between 1 and 5."), frappe.ValidationError)
 	conv.db_set({"csat_rating": score, "csat_feedback": (feedback or "").strip()[:1000]})
+	_publish_visitor_status(conv)
 	return {"ok": True, "csat_rating": score}
 
 
@@ -693,6 +742,7 @@ def send_widget_reply(conversation: str, body: str) -> dict[str, Any]:
 
 	msg_dict = _sanitize_message(msg_doc.as_dict())
 	_publish_inbox_update(inbox, conv, msg_dict)
+	_publish_visitor_message(conv, msg_dict)
 	return {"message": msg_dict}
 
 
@@ -704,6 +754,8 @@ def update_widget_conversation_status(conversation: str, status: str) -> dict[st
 	conv = frappe.get_doc("Nudg Conversation", conversation)
 	conv.check_permission("write")
 	conv.db_set("status", status)
+	conv.status = status
+	_publish_visitor_status(conv, status)
 	return {"name": conv.name, "status": status}
 
 

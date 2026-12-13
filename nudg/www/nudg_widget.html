@@ -78,10 +78,13 @@
     <p>Opens a new WhatsApp chat. Your website messages stay here.</p>
   </div>
 
+  <script src="/assets/nudg/js/vendor/socket.io.min.js"></script>
   <script>
     (function () {
       var token = {{ website_token | tojson }};
       var csrfToken = {{ csrf_token | tojson }};
+      var socketSite = {{ socket_site | tojson }};
+      var socketDevPort = {{ socket_dev_port | tojson }};
       var sessionKey = "nudg_widget_session_" + token;
       var seenKey = "nudg_widget_seen_" + token;
       var sessionToken = readStorage(sessionKey) || "";
@@ -93,8 +96,14 @@
       var config = {};
       var currentMessages = [];
       var lastCreation = "";
-      var pollTimer = null;
-      var pollInFlight = false;
+      var syncInFlight = false;
+      var convStatus = null;
+      var csatRating = null;
+      var socket = null;
+      var roomToken = "";
+      var needsCatchUp = false;
+      var hiddenAt = 0;
+      var HIDDEN_LONG_ENOUGH_MS = 30000;
 
       function readStorage(key) {
         try { return localStorage.getItem(key); } catch { return null; }
@@ -129,8 +138,10 @@
         }
       }
 
-      function renderMessages(list, status, csatRating, identified) {
+      function renderMessages(list, status, rating, identified) {
         currentMessages = list || [];
+        convStatus = status || null;
+        csatRating = rating || null;
         var el = document.getElementById("messages");
         var wasNearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
         el.innerHTML = "";
@@ -184,7 +195,7 @@
         isIdentified = !!identified;
         var showPrechat = !!config.pre_chat_enabled && !hasConversation && !isIdentified;
         document.getElementById("prechatBox").style.display = showPrechat ? "flex" : "none";
-        document.getElementById("csatBox").style.display = status === "Resolved" && !csatRating ? "block" : "none";
+        document.getElementById("csatBox").style.display = status === "Resolved" && !rating ? "block" : "none";
       }
 
       function mergeMessages(incoming) {
@@ -209,37 +220,94 @@
         return merged;
       }
 
-      function schedulePoll() {
-        if (pollTimer) clearTimeout(pollTimer);
-        if (document.hidden) return;
-        var interval = isWidgetOpen ? 3000 : 15000;
-        pollTimer = setTimeout(function () { poll(false); }, interval);
-      }
-
-      function poll(full) {
-        if (!sessionToken || pollInFlight) return;
-        pollInFlight = true;
+      // Replies arrive over the realtime socket. A request to the server is made only to load the
+      // thread, when the widget opens, and to catch up after the connection was lost.
+      function syncMessages(full) {
+        if (!sessionToken || syncInFlight) return;
+        syncInFlight = true;
         var args = { website_token: token, session_token: sessionToken };
         if (!full && lastCreation) args.after = lastCreation;
         api("get_messages", args)
           .then(function (res) {
-            var list = full || !lastCreation ? (res.messages || []) : mergeMessages(res.messages);
-            if (full || !lastCreation) {
+            subscribeToConversation(res.pubsub_token);
+            var replace = full || !lastCreation;
+            var list = replace ? (res.messages || []) : mergeMessages(res.messages);
+            if (replace) {
               lastCreation = list.length ? (list[list.length - 1].creation || "") : "";
             }
-            if (full || (res.messages && res.messages.length)) {
-              renderMessages(list, res.status, res.csat_rating, res.identified);
-            }
+            var changed = replace || (res.messages && res.messages.length) ||
+              res.status !== convStatus || (res.csat_rating || null) !== csatRating;
+            if (changed) renderMessages(list, res.status, res.csat_rating, res.identified);
           })
           .catch(function () {})
-          .finally(function () {
-            pollInFlight = false;
-            schedulePoll();
-          });
+          .finally(function () { syncInFlight = false; });
+      }
+
+      function onServerEvent(event) {
+        if (!event) return;
+        if (event.type === "message" && event.message && event.message.name) {
+          var known = currentMessages.some(function (m) { return m.name === event.message.name; });
+          if (known) return;
+          renderMessages(mergeMessages([event.message]), convStatus, csatRating, isIdentified);
+        } else if (event.type === "status") {
+          renderMessages(currentMessages, event.status, event.csat_rating, isIdentified);
+        }
+      }
+
+      function socketOrigin() {
+        var loc = window.location;
+        if (socketDevPort) return loc.protocol + "//" + loc.hostname + ":" + socketDevPort;
+        return loc.origin;
+      }
+
+      function startSocket() {
+        if (socket || typeof io !== "function" || !socketSite) return;
+        // The first connect also syncs once: a reply sent between loading the thread and
+        // joining the room would otherwise be missed.
+        needsCatchUp = true;
+        socket = io(socketOrigin() + "/" + socketSite, {
+          // The widget runs inside a cross-site iframe, where the browser withholds the guest
+          // session cookie. A header lets the long-poll handshake identify the visitor as a
+          // guest anyway; it grants nothing beyond joining the secret conversation room.
+          extraHeaders: { Authorization: "nudg-widget" },
+          withCredentials: true,
+          reconnectionDelay: 2000,
+          reconnectionDelayMax: 30000,
+          randomizationFactor: 0.5,
+        });
+        socket.on("connect", function () {
+          // Rooms do not survive a reconnect, so join again every time.
+          if (roomToken) socket.emit("task_subscribe", roomToken);
+          if (needsCatchUp) {
+            needsCatchUp = false;
+            syncMessages(false);
+          }
+        });
+        socket.on("disconnect", function () { needsCatchUp = true; });
+        socket.on("connect_error", function () { needsCatchUp = true; });
+        socket.on("nudg_widget", onServerEvent);
+      }
+
+      function leaveConversation() {
+        if (socket && socket.connected && roomToken) socket.emit("task_unsubscribe", roomToken);
+        roomToken = "";
+      }
+
+      function subscribeToConversation(pubsubToken) {
+        if (!pubsubToken || pubsubToken === roomToken) return;
+        if (socket && socket.connected && roomToken) socket.emit("task_unsubscribe", roomToken);
+        roomToken = pubsubToken;
+        startSocket();
+        if (socket && socket.connected) socket.emit("task_subscribe", roomToken);
       }
 
       document.addEventListener("visibilitychange", function () {
-        if (!document.hidden) poll(false);
+        if (document.hidden) {
+          hiddenAt = Date.now();
+        } else if (hiddenAt && Date.now() - hiddenAt >= HIDDEN_LONG_ENOUGH_MS) {
+          hiddenAt = 0;
+          syncMessages(false);
+        }
       });
 
       document.getElementById("closeBtn").addEventListener("click", function () {
@@ -257,11 +325,10 @@
           window.parent.postMessage({ type: "nudg:unread", count: 0 }, "*");
           var el = document.getElementById("messages");
           el.scrollTop = el.scrollHeight;
-          poll(false);
+          syncMessages(false);
         }
         if (d.type === "nudg:closed") {
           isWidgetOpen = false;
-          schedulePoll();
         }
         if (d.type === "nudg:setUser" && d.identifier && sessionToken) {
           api("set_user", Object.assign({}, d.payload || {}, { website_token: token, session_token: sessionToken, identifier: d.identifier }))
@@ -270,7 +337,10 @@
                 sessionToken = res.session_token;
                 saveStorage(sessionKey, sessionToken);
                 isIdentified = true;
-                poll();
+                leaveConversation();
+                subscribeToConversation(res.pubsub_token);
+                // The verified identity may own a different conversation; load it afresh.
+                syncMessages(true);
               }
             }).catch(function () {});
         }
@@ -306,8 +376,8 @@
           var pollCursor = lastCreation;
           var list = mergeMessages(result.message ? [result.message] : []);
           lastCreation = pollCursor;
-          renderMessages(list, result.status, null, isIdentified || !!preChat);
-          poll();
+          renderMessages(list, result.status, csatRating, isIdentified || !!preChat);
+          subscribeToConversation(result.pubsub_token);
         }).catch(function () {
           sendError.textContent = "Message could not be sent. Try again, or use WhatsApp if available.";
           sendError.hidden = false;
@@ -323,7 +393,9 @@
         b.className = "star";
         b.textContent = n + " ★";
         b.addEventListener("click", function () {
-          api("submit_csat", { website_token: token, session_token: sessionToken, rating: n }).then(poll);
+          api("submit_csat", { website_token: token, session_token: sessionToken, rating: n }).then(function (res) {
+            renderMessages(currentMessages, convStatus, res.csat_rating || n, isIdentified);
+          }).catch(function () {});
         });
         starsEl.appendChild(b);
       });
@@ -346,7 +418,8 @@
           document.getElementById("handoff").hidden = false;
         }
         window.parent.postMessage({ type: "nudg:theme", color: color }, "*");
-        poll(true);
+        subscribeToConversation(results[1].pubsub_token);
+        syncMessages(true);
       });
     })();
   </script>
