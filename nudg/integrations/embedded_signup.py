@@ -637,7 +637,8 @@ def refresh_account_meta_status(account: str) -> dict[str, Any]:
 		doc.platform_type = platform_type
 	if meta.get_field("payment_ok") and payment_ok is not None:
 		doc.payment_ok = 1 if payment_ok else 0
-	if meta.get_field("payment_checked_on"):
+	# Only an answered check counts as "checked"; an unknown result must not arm the send gate.
+	if meta.get_field("payment_checked_on") and payment_ok is not None:
 		doc.payment_checked_on = frappe.utils.now_datetime()
 	doc.save(ignore_permissions=True)
 	frappe.db.commit()
@@ -1024,7 +1025,28 @@ def diagnose_account(account_name: str, retry_subscribe: bool = False) -> dict[s
 	)
 	result["account"] = doc.name
 	result["account_name"] = doc.get("account_name") or doc.name
+	result["payment_ok"] = _refresh_payment_status(doc, token, version)
 	return result
+
+
+def _refresh_payment_status(doc, token: str, version: str) -> bool | None:
+	"""Re-check payment health and store it, so a stale send block can be cleared.
+
+	An unanswered check (None) leaves the stored state untouched."""
+	if not token:
+		return None
+	meta = frappe.get_meta("WA Account")
+	if not meta.get_field("payment_ok"):
+		return None
+	health_id = str(doc.get("messaging_account_id") or doc.get("business_id") or "").strip()
+	payment_ok = check_waba_payment_method(health_id, token, version) if health_id else None
+	if payment_ok is None:
+		return None
+	updates = {"payment_ok": 1 if payment_ok else 0}
+	if meta.get_field("payment_checked_on"):
+		updates["payment_checked_on"] = frappe.utils.now_datetime()
+	frappe.db.set_value("WA Account", doc.name, updates, update_modified=False)
+	return payment_ok
 
 
 def _mobile_title(display: str | None) -> str:

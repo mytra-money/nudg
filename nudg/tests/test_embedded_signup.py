@@ -326,6 +326,74 @@ class TestEmbeddedSignup(unittest.TestCase):
 		self.assertEqual(result["display_status"], "CONNECTED")
 		doc.save.assert_called_once()
 
+	@patch("nudg.integrations.embedded_signup.check_waba_payment_method", return_value=None)
+	@patch("nudg.integrations.embedded_signup._phone_mode", return_value={"status": "CONNECTED"})
+	def test_refresh_with_unknown_payment_does_not_mark_it_checked(self, _phone, _payment):
+		doc = MagicMock()
+		doc.name = "ACC-1"
+		doc.get_password.return_value = "EAABToken"
+		values = {"phone_id": "200", "business_id": "100", "messaging_account_id": "555000111"}
+		doc.get.side_effect = lambda field, default=None: values.get(field, default)
+		doc.payment_checked_on = None
+		meta = MagicMock()
+		meta.get_field.return_value = True
+		settings = MagicMock()
+		settings.graph_api_version = "v23.0"
+		with (
+			patch.object(embedded_signup.frappe.db, "exists", return_value=True),
+			patch.object(embedded_signup.frappe.db, "has_column", return_value=True),
+			patch.object(embedded_signup.frappe, "get_doc", return_value=doc),
+			patch.object(embedded_signup.frappe, "get_meta", return_value=meta),
+			patch.object(embedded_signup.frappe, "get_single", return_value=settings),
+			patch.object(embedded_signup, "public_config", return_value={"graph_api_version": "v23.0"}),
+			patch.object(embedded_signup.frappe.db, "commit"),
+		):
+			result = embedded_signup.refresh_account_meta_status("ACC-1")
+		self.assertIsNone(result["payment_ok"])
+		self.assertIsNone(doc.payment_checked_on)
+
+	def test_diagnose_account_stores_the_rechecked_payment_state(self):
+		doc = MagicMock()
+		doc.name = "ACC-1"
+		doc.get_password.return_value = "EAABToken"
+		values = {"business_id": "100", "messaging_account_id": "555000111", "phone_id": "200"}
+		doc.get.side_effect = lambda field, default=None: values.get(field, default)
+		meta = MagicMock()
+		meta.get_field.return_value = True
+		with (
+			patch.object(embedded_signup.frappe, "get_doc", return_value=doc),
+			patch.object(embedded_signup.frappe, "get_meta", return_value=meta),
+			patch.object(embedded_signup.frappe.db, "exists", return_value=False),
+			patch.object(embedded_signup.frappe.db, "set_value") as set_value,
+			patch.object(embedded_signup, "diagnose_connection", return_value={"ready": True}),
+			patch.object(embedded_signup, "check_waba_payment_method", return_value=True) as payment,
+		):
+			result = embedded_signup.diagnose_account("ACC-1")
+		payment.assert_called_once()
+		self.assertEqual(payment.call_args.args[0], "555000111")
+		self.assertTrue(result["payment_ok"])
+		self.assertEqual(set_value.call_args.args[2]["payment_ok"], 1)
+
+	def test_diagnose_account_leaves_payment_state_when_meta_does_not_answer(self):
+		doc = MagicMock()
+		doc.name = "ACC-1"
+		doc.get_password.return_value = "EAABToken"
+		values = {"business_id": "100", "phone_id": "200"}
+		doc.get.side_effect = lambda field, default=None: values.get(field, default)
+		meta = MagicMock()
+		meta.get_field.return_value = True
+		with (
+			patch.object(embedded_signup.frappe, "get_doc", return_value=doc),
+			patch.object(embedded_signup.frappe, "get_meta", return_value=meta),
+			patch.object(embedded_signup.frappe.db, "exists", return_value=False),
+			patch.object(embedded_signup.frappe.db, "set_value") as set_value,
+			patch.object(embedded_signup, "diagnose_connection", return_value={"ready": True}),
+			patch.object(embedded_signup, "check_waba_payment_method", return_value=None),
+		):
+			result = embedded_signup.diagnose_account("ACC-1")
+		self.assertIsNone(result["payment_ok"])
+		set_value.assert_not_called()
+
 	def test_current_app_secret_is_used(self):
 		doc = MagicMock()
 		doc.doctype = "WA Signup Settings"

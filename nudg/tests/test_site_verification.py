@@ -120,12 +120,19 @@ class TestSiteVerification(unittest.TestCase):
 	def test_down_client_keeps_the_message_after_three_tries(self):
 		client = _DownClient()
 		store = RemoteStore("WA-REMOTE", object(), client)
+		previous_flags = frappe.local.flags
 		frappe.local.flags = frappe._dict()
-		frappe.local.db = MagicMock()
-		frappe.db.get_value.side_effect = lambda doctype, account, field: (
-			"123456789" if field == "phone_id" else None
-		)
-		with patch("nudg.integrations.site_sync.mark_site_unreachable") as mark, \
+		self.addCleanup(setattr, frappe.local, "flags", previous_flags)
+		real_get_value = frappe.db.get_value
+
+		def get_value(*args, **kwargs):
+			# Only the phone id lookup is faked; DocType meta loads reach the real database.
+			if len(args) == 3 and args[2] == "phone_id":
+				return "123456789"
+			return real_get_value(*args, **kwargs)
+
+		with patch.object(frappe.db, "get_value", side_effect=get_value), \
+			patch("nudg.integrations.site_sync.mark_site_unreachable") as mark, \
 			patch("nudg.integrations.site_sync.remember_message") as remember, \
 			patch("nudg.integrations.site_store.frappe.log_error"), \
 			patch("whatsapp.whatsapp.webhook._create_incoming_message", side_effect=RuntimeError("no local")):
