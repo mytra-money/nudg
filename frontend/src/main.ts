@@ -7,9 +7,11 @@ import { initSocket } from './socket'
 import translationPlugin from './translation'
 import { createDialog } from './utils/dialogs'
 import { purgeSharedDeskCache } from './utils/deskCache'
+import { installCompanyHeader } from './stores/company'
 import './style.css'
 
 purgeSharedDeskCache()
+installCompanyHeader()
 
 const pinia = createPinia()
 const app = createApp(App)

@@ -121,11 +121,12 @@ def get_user_wa_accounts(user: str | None = None) -> list[str]:
 def _query_user_wa_accounts(user: str) -> list[str]:
 	roles = _get_roles(user)
 	if user == "Administrator" or "System Manager" in roles:
-		return frappe.get_all(
+		names = frappe.get_all(
 			"WA Account",
 			pluck="name",
 			order_by="account_name asc",
 		)
+		return _narrow_to_active_company("WA Account", names, user)
 
 	# Fetch explicit User Permissions on WA Account
 	accounts = frappe.get_all(
@@ -140,7 +141,12 @@ def _query_user_wa_accounts(user: str) -> list[str]:
 		if acc and frappe.db.exists("WA Account", acc):
 			valid.append(acc)
 
-	return valid
+	# A company's owner and its WhatsApp Managers see every number the company has.
+	for name in _company_records("WA Account", _managed_companies(user)):
+		if name not in valid:
+			valid.append(name)
+
+	return _narrow_to_active_company("WA Account", valid, user)
 
 
 def get_assigned_wa_accounts(user: str | None = None) -> list[str]:
@@ -400,7 +406,7 @@ def _account_query_for(doctype: str, fieldname: str = "whatsapp_account", user: 
 		return "1=0"
 
 	roles = _get_roles(user)
-	if user == "Administrator" or "System Manager" in roles:
+	if (user == "Administrator" or "System Manager" in roles) and not get_active_company(user):
 		return ""
 
 	accounts = get_user_wa_accounts(user)
@@ -508,8 +514,7 @@ def get_tenant_campaign_query(user: str | None = None) -> str:
 	if user in ("Guest", None):
 		return "1=0"
 
-	roles = _get_roles(user)
-	if user == "Administrator" or "System Manager" in roles:
+	if _sees_everything(user):
 		return ""
 
 	accounts = get_user_wa_accounts(user)
@@ -522,7 +527,7 @@ def get_tenant_campaign_query(user: str | None = None) -> str:
 
 def get_tenant_quick_reply_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
-	if user == "Administrator" or "System Manager" in _get_roles(user):
+	if _sees_everything(user):
 		return ""
 	accounts = get_user_wa_accounts(user)
 	if not accounts:
@@ -616,12 +621,13 @@ def get_user_nudg_inboxes(user: str | None = None) -> list[str]:
 
 	roles = _get_roles(user)
 	if user == "Administrator" or "System Manager" in roles:
-		return frappe.get_all("Nudg Inbox", pluck="name", order_by="inbox_name asc")
+		names = frappe.get_all("Nudg Inbox", pluck="name", order_by="inbox_name asc")
+		return _narrow_to_active_company("Nudg Inbox", names, user)
 
 	cache_key = f"nudg:inboxes:{user}"
 	cached = cache_get(cache_key)
 	if isinstance(cached, list):
-		return list(cached)
+		return _narrow_to_active_company("Nudg Inbox", list(cached), user)
 
 	owned = set(frappe.get_all("Nudg Inbox", filters={"owner": user}, pluck="name") or [])
 	member_of = set(
@@ -632,9 +638,11 @@ def get_user_nudg_inboxes(user: str | None = None) -> list[str]:
 		)
 		or []
 	)
-	inboxes = sorted(owned | member_of)
+	# A company's owner and its WhatsApp Managers see every inbox the company has.
+	company_wide = set(_company_records("Nudg Inbox", _managed_companies(user)))
+	inboxes = sorted(owned | member_of | company_wide)
 	cache_set(cache_key, inboxes, 120)
-	return inboxes
+	return _narrow_to_active_company("Nudg Inbox", inboxes, user)
 
 
 def on_nudg_inbox_change(doc=None, method=None) -> None:
@@ -644,7 +652,7 @@ def on_nudg_inbox_change(doc=None, method=None) -> None:
 
 def get_tenant_inbox_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
-	if user == "Administrator" or "System Manager" in _get_roles(user):
+	if _sees_everything(user):
 		return ""
 	inboxes = get_user_nudg_inboxes(user)
 	if not inboxes:
@@ -655,7 +663,7 @@ def get_tenant_inbox_query(user: str | None = None) -> str:
 
 def get_tenant_nudg_conversation_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
-	if user == "Administrator" or "System Manager" in _get_roles(user):
+	if _sees_everything(user):
 		return ""
 	inboxes = get_user_nudg_inboxes(user)
 	if not inboxes:
@@ -666,7 +674,7 @@ def get_tenant_nudg_conversation_query(user: str | None = None) -> str:
 
 def get_tenant_nudg_message_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
-	if user == "Administrator" or "System Manager" in _get_roles(user):
+	if _sees_everything(user):
 		return ""
 	inboxes = get_user_nudg_inboxes(user)
 	if not inboxes:
@@ -743,7 +751,83 @@ def get_user_companies(user: str | None = None) -> list[str]:
 	return names
 
 
+ACTIVE_COMPANY_HEADER = "X-Nudg-Company"
+
+
+def _requested_company() -> str | None:
+	"""The company the Nudg app asked to work in, from its request header."""
+	request = getattr(frappe.local, "request", None)
+	headers = getattr(request, "headers", None)
+	if not headers:
+		return None
+	value = (headers.get(ACTIVE_COMPANY_HEADER) or "").strip()
+	return value or None
+
+
+def get_active_company(user: str | None = None) -> str | None:
+	"""The company this request is narrowed to, or None for everything the user may see.
+
+	The app sends the chosen company with each request. It can only narrow: a company the
+	user has no access to is ignored, so the header never widens anyone's access.
+	"""
+	session_user = getattr(getattr(frappe, "session", None), "user", None)
+	user = user or session_user
+	if not user or user == "Guest" or user != session_user:
+		return None
+	requested = _requested_company()
+	if not requested:
+		return None
+	return requested if requested in get_user_companies(user) else None
+
+
+def _sees_everything(user: str) -> bool:
+	"""Administrators and System Managers see all companies until they pick one."""
+	return (user == "Administrator" or "System Manager" in _get_roles(user)) and not get_active_company(user)
+
+
+def _scoped_companies(user: str) -> list[str]:
+	active = get_active_company(user)
+	return [active] if active else get_user_companies(user)
+
+
+def _has_company_field(doctype: str) -> bool:
+	try:
+		return bool(frappe.get_meta(doctype).has_field("nudg_company"))
+	except Exception:
+		return False
+
+
+def _narrow_to_active_company(doctype: str, names: list[str], user: str) -> list[str]:
+	"""Keep only the records of the chosen company, in their original order."""
+	active = get_active_company(user)
+	if not active or not names or not _has_company_field(doctype):
+		return names
+	keep = set(
+		frappe.get_all(doctype, filters={"name": ["in", names], "nudg_company": active}, pluck="name")
+	)
+	return [name for name in names if name in keep]
+
+
+def _company_records(doctype: str, companies: list[str]) -> list[str]:
+	if not companies or not _has_company_field(doctype):
+		return []
+	return frappe.get_all(doctype, filters={"nudg_company": ["in", companies]}, pluck="name", order_by="name asc")
+
+
+def _managed_companies(user: str) -> list[str]:
+	"""Companies the user runs: ones they own, plus every company a WhatsApp Manager belongs to."""
+	if not frappe.db.exists("DocType", "Nudg Company"):
+		return []
+	if "WhatsApp Manager" in _get_roles(user):
+		return get_user_companies(user)
+	return frappe.get_all("Nudg Company", filters={"owner_user": user}, pluck="name") or []
+
+
 def default_user_company(user: str | None = None) -> str | None:
+	"""The company a new record belongs to: the one chosen in the switcher, else the first."""
+	active = get_active_company(user)
+	if active:
+		return active
 	companies = get_user_companies(user)
 	return companies[0] if companies else None
 
@@ -812,11 +896,15 @@ def has_company_permission(doc: Any, ptype: str = "read", user: str | None = Non
 def get_tenant_external_site_query(user: str | None = None) -> str:
 	user = user or getattr(getattr(frappe, "session", None), "user", None) or "Guest"
 	roles = _get_roles(user)
-	if user == "Administrator" or "System Manager" in roles:
+	if _sees_everything(user):
 		return ""
+	if user == "Administrator" or "System Manager" in roles:
+		companies = _scoped_companies(user)
+		escaped = ", ".join(frappe.db.escape(name) for name in companies) or "NULL"
+		return f"`tabNudg External Site`.nudg_company IN ({escaped})"
 	if "WhatsApp Manager" not in roles:
 		return "1=0"
-	companies = get_user_companies(user)
+	companies = _scoped_companies(user)
 	if not companies:
 		return f"`tabNudg External Site`.owner = {frappe.db.escape(user)}"
 	escaped = ", ".join(frappe.db.escape(name) for name in companies)

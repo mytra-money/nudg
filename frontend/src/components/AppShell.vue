@@ -32,6 +32,8 @@ import {
 } from 'frappe-ui/experimental'
 import WorkspaceHeader from '@/components/WorkspaceHeader.vue'
 import UserProfileMenu from '@/components/UserProfileMenu.vue'
+import CompanySwitcher from '@/components/CompanySwitcher.vue'
+import { activeCompany, companies, hasCompanyChoice } from '@/stores/company'
 import DeskGate from '@/components/DeskGate.vue'
 import { isManager, useDesk } from '@/stores/desk'
 import { navGroups, shellNav } from '@/router'
@@ -80,7 +82,10 @@ const whatsappLocked = computed(() => route.meta.channelTool
   ? !capabilities.value[route.meta.channelTool]
   : Boolean(route.meta.whatsappOnly && !capabilities.value.whatsapp),
 )
-const companyName = computed(() => window.companies?.[0] || 'Workspace')
+const companyName = computed(() => {
+  if (hasCompanyChoice.value) return activeCompany.value || 'All companies'
+  return companies.value[0] || 'Workspace'
+})
 const headerScopeLabel = computed(() => {
   if (route.path === '/conversations') {
     const type = route.query.channel
@@ -269,6 +274,7 @@ onUnmounted(() => {
             :inert="sidebarCollapsed"
           >
             <SidebarHeader :title="companyName" :show-logo="false" />
+            <CompanySwitcher />
             <div class="min-h-0 flex-1 space-y-3 overflow-y-auto px-2 py-2">
               <SidebarSection v-for="group in groups" :key="group.label" :label="group.label">
                 <SidebarItem v-for="link in group.links" :key="link.to" :label="link.label" :icon="link.icon" :route="link.to" :active="isActive(link.to)">
@@ -363,6 +369,7 @@ onUnmounted(() => {
 
       <BottomSheet v-model:open="moreOpen" title="More">
         <div class="space-y-4 px-4 pb-5">
+          <CompanySwitcher inline />
           <section v-for="group in groups" :key="group.label">
             <h2 class="mb-1 px-2 text-sm font-medium text-ink-gray-6">{{ group.label }}</h2>
             <div class="divide-y divide-outline-gray-1 rounded-4 border border-outline-gray-2">
