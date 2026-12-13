@@ -1485,6 +1485,21 @@ def check_whatsapp_connection(account: str, retry_subscribe: int | str | None = 
 	return diagnose_account(account, retry_subscribe=bool(frappe.utils.cint(retry_subscribe)))
 
 
+def _account_team_users(account: str) -> set[str]:
+	"""Users who have access to one WA Account: those granted it, plus its owner."""
+	users = set(
+		frappe.get_all(
+			"User Permission",
+			filters={"allow": "WA Account", "for_value": account},
+			pluck="user",
+		)
+	)
+	owner = frappe.db.get_value("WA Account", account, "owner")
+	if owner:
+		users.add(owner)
+	return users
+
+
 @frappe.whitelist()
 def list_team_members(account: str | None = None) -> list:
 	"""List team members who share the user's permitted WA Account(s)."""
@@ -1497,16 +1512,8 @@ def list_team_members(account: str | None = None) -> list:
 
 	target_acc = account if (account and account in user_accounts) else user_accounts[0]
 
-	user_perms = frappe.get_all(
-		"User Permission",
-		filters={"allow": "WA Account", "for_value": target_acc},
-		pluck="user",
-	)
-
 	acc_owner = frappe.db.get_value("WA Account", target_acc, "owner")
-	all_users = set(user_perms)
-	if acc_owner:
-		all_users.add(acc_owner)
+	all_users = _account_team_users(target_acc)
 
 	members = []
 	for u in sorted(all_users):
@@ -1666,6 +1673,19 @@ def update_team_member(
 	email = (email or "").strip().lower()
 	if not frappe.db.exists("User", email):
 		frappe.throw(_("User not found."))
+
+	# Only people on this account's own team can be changed through it. Without this a
+	# manager of any one account could edit any user on the site.
+	if not frappe.db.exists("WA Account", account):
+		frappe.throw(_("WhatsApp account not found."))
+	is_site_admin = user == "Administrator" or "System Manager" in _get_roles(user)
+	if not is_site_admin:
+		if email not in _account_team_users(account):
+			frappe.throw(_("This person is not on your team."), frappe.PermissionError)
+		if email == user:
+			frappe.throw(_("You cannot change your own role or access."), frappe.PermissionError)
+		if "System Manager" in _get_roles(email) or email == "Administrator":
+			frappe.throw(_("This person cannot be changed from here."), frappe.PermissionError)
 
 	acc_owner = frappe.db.get_value("WA Account", account, "owner")
 	if email == acc_owner and (enabled == 0 or role == "WhatsApp User"):

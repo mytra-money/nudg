@@ -62,6 +62,7 @@ user_invitation = {
 }
 
 permission_query_conditions = {
+	"WA Account": "nudg.security.get_tenant_account_query",
 	"WA Profile": "nudg.security.get_tenant_conversation_query",
 	"WA Message": "nudg.security.get_tenant_message_query",
 	"UTM Campaign": "nudg.security.get_tenant_campaign_query",
@@ -85,6 +86,7 @@ permission_query_conditions = {
 }
 
 has_permission = {
+	"WA Account": "nudg.security.has_account_permission",
 	"WA Profile": "nudg.security.has_tenant_permission",
 	"WA Message": "nudg.security.has_message_permission",
 	"UTM Campaign": "nudg.security.has_tenant_permission",

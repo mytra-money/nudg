@@ -411,6 +411,18 @@ def _account_query_for(doctype: str, fieldname: str = "whatsapp_account", user: 
 	return f"`tab{doctype}`.{fieldname} IN ({escaped})"
 
 
+def get_tenant_account_query(user: str | None = None) -> str:
+	"""A WhatsApp account is visible only to people granted it. No grant means none."""
+	return _account_query_for("WA Account", "name", user)
+
+
+def has_account_permission(doc: Any, ptype: str = "read", user: str | None = None) -> bool:
+	"""One account's access check. Creating a new account stays with the role check."""
+	if ptype == "create" or (hasattr(doc, "is_new") and doc.is_new()):
+		return True
+	return has_tenant_permission(doc, ptype, user)
+
+
 def get_tenant_conversation_query(user: str | None = None) -> str:
 	"""Limit inbox profiles to the WhatsApp accounts this user may see."""
 	return _account_query_for("WA Profile", "whatsapp_account", user)
