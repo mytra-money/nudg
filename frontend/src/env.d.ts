@@ -42,6 +42,10 @@ interface Window {
     realtime?: {
       on?: (event: string, handler: (data: unknown) => void) => void
       off?: (event: string, handler: (data: unknown) => void) => void
+      socket?: {
+        on: (event: string, handler: (...args: unknown[]) => void) => void
+        off: (event: string, handler: (...args: unknown[]) => void) => void
+      }
     }
   }
   whatsapp_installed?: boolean

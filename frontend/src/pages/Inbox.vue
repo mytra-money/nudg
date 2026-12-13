@@ -24,7 +24,7 @@ import { previewText, serviceWindow } from '@/utils/format'
 import { errorText } from '@/utils/errors'
 import { capabilities, channelsLoaded, workspaceChannels } from '@/stores/channels'
 import { isManager, useDesk } from '@/stores/desk'
-import { offDeskEvent, onDeskEvent } from '@/socket'
+import { offDeskEvent, onDeskEvent, onResync } from '@/socket'
 import {
   assignConversation,
   listAssignableUsers,
@@ -195,6 +195,7 @@ const scroller = ref<HTMLElement | null>(null)
 const sessionUser = readSessionUser()
 const now = ref(Date.now())
 let clock = 0
+let stopResync: (() => void) | undefined
 function inboxChanged(payload: unknown) {
   if (!payload || typeof payload !== 'object') return
   const event = payload as { channel?: string; conversation?: string; unread_count?: number }
@@ -209,10 +210,11 @@ function inboxChanged(payload: unknown) {
 
 onMounted(() => {
   onDeskEvent('nudg_inbox', inboxChanged)
+  // Only keeps "5m ago" style labels current. Data arrives over the socket.
   clock = window.setInterval(() => {
     now.value = Date.now()
-    void refreshFirstPage()
-  }, 15000)
+  }, 30000)
+  stopResync = onResync(() => void refreshFirstPage())
   if (window.csrf_token) {
     void fetchDirectoryAccess()
       .then((row) => {
@@ -255,6 +257,7 @@ onUnmounted(() => {
   selectionRequest++
   offDeskEvent('nudg_inbox', inboxChanged)
   window.clearInterval(clock)
+  stopResync?.()
   document.removeEventListener('pointerdown', onQuickReplyPointerDown, true)
 })
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Avatar, Badge, Button, Dropdown, Select, TextInput, call, toast } from 'frappe-ui'
-import { offDeskEvent, onDeskEvent } from '@/socket'
+import { offDeskEvent, onDeskEvent, onResync } from '@/socket'
 import { errorText } from '@/utils/errors'
 
 const props = defineProps<{
@@ -177,7 +177,7 @@ async function changeStatus(status: unknown) {
 }
 
 const threadBox = ref<HTMLElement | null>(null)
-let timer: ReturnType<typeof setInterval> | undefined
+let stopResync: (() => void) | undefined
 
 function scrollBottom() {
   setTimeout(() => {
@@ -205,13 +205,11 @@ onMounted(() => {
     void loadList()
   }
   onDeskEvent('nudg_inbox', onInboxEvent)
-  // Live events do the real work. This is only a safety net for a dropped connection,
-  // so it runs quietly, never while the tab is hidden, and never redraws an unchanged chat.
-  timer = setInterval(() => {
-    if (document.hidden) return
+  // Live events do the work. After a dropped connection or a long hidden tab, catch up once.
+  stopResync = onResync(() => {
     if (!props.conversationName) void loadList(true)
     if (selected.value) void openThread(selected.value, true)
-  }, 10000)
+  })
 })
 
 watch(
@@ -224,7 +222,7 @@ watch(
 onUnmounted(() => {
   threadRequest++
   offDeskEvent('nudg_inbox', onInboxEvent)
-  if (timer) clearInterval(timer)
+  stopResync?.()
 })
 </script>
 

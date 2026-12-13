@@ -55,3 +55,49 @@ export function offDeskEvent(event: string, handler: (data: unknown) => void): v
   window.frappe?.realtime?.off?.(event, handler)
   getSocket()?.off(event, handler)
 }
+
+const HIDDEN_LONG_ENOUGH_MS = 30_000
+
+/**
+ * Catch up once after live events may have been missed: the socket dropped and came back,
+ * or the tab was hidden for a while. This is not polling. It runs only after such a gap.
+ * Returns a function that stops listening.
+ */
+export function onResync(handler: () => void): () => void {
+  const sockets = [window.frappe?.realtime?.socket, getSocket()].filter(
+    (item, index, all): item is NonNullable<typeof item> => Boolean(item) && all.indexOf(item) === index,
+  ) as unknown as Socket[]
+
+  let dropped = false
+  const onDisconnect = () => {
+    dropped = true
+  }
+  const onConnect = () => {
+    if (!dropped) return
+    dropped = false
+    handler()
+  }
+  for (const target of sockets) {
+    target.on('disconnect', onDisconnect)
+    target.on('connect', onConnect)
+  }
+
+  let hiddenAt = 0
+  const onVisibility = () => {
+    if (document.hidden) {
+      hiddenAt = Date.now()
+      return
+    }
+    if (hiddenAt && Date.now() - hiddenAt >= HIDDEN_LONG_ENOUGH_MS) handler()
+    hiddenAt = 0
+  }
+  document.addEventListener('visibilitychange', onVisibility)
+
+  return () => {
+    for (const target of sockets) {
+      target.off('disconnect', onDisconnect)
+      target.off('connect', onConnect)
+    }
+    document.removeEventListener('visibilitychange', onVisibility)
+  }
+}
