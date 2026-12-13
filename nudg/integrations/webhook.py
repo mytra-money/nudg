@@ -41,6 +41,15 @@ def receive() -> Response | str:
 
 
 def _read_webhook_secret() -> str:
+	"""The key Meta signs webhooks with.
+
+	An explicit WA Settings secret wins. Otherwise a Tech Provider site uses the Meta
+	app secret saved for Embedded Signup, because the same app delivers the webhooks;
+	that way nobody has to paste a second copy of it."""
+	return _wa_settings_secret() or _signup_app_secret()
+
+
+def _wa_settings_secret() -> str:
 	field = None
 	try:
 		field = frappe.get_meta("WA Settings").get_field("webhook_secret")
@@ -50,9 +59,21 @@ def _read_webhook_secret() -> str:
 		from frappe.utils.password import get_decrypted_password
 
 		secret = get_decrypted_password("WA Settings", "WA Settings", "webhook_secret", raise_exception=False)
-		return secret if isinstance(secret, str) else ""
+		return secret.strip() if isinstance(secret, str) else ""
 	secret = frappe.db.get_single_value("WA Settings", "webhook_secret")
-	return secret if isinstance(secret, str) and secret.strip().strip("*") else ""
+	return secret.strip() if isinstance(secret, str) and secret.strip().strip("*") else ""
+
+
+def _signup_app_secret() -> str:
+	from frappe.utils.password import get_decrypted_password
+
+	try:
+		secret = get_decrypted_password(
+			"WA Signup Settings", "WA Signup Settings", "app_secret", raise_exception=False
+		)
+	except Exception:
+		return ""
+	return secret.strip() if isinstance(secret, str) else ""
 
 
 def _verify_meta_signature() -> None:

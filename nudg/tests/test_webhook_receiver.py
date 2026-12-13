@@ -188,3 +188,35 @@ class TestWebhookReceiver(unittest.TestCase):
 			patch("nudg.integrations.site_store.ingest", side_effect=RuntimeError("storage unavailable")):
 			with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
 				webhook.handler()
+
+
+class TestWebhookSecretSource(unittest.TestCase):
+	"""The signing key comes from WA Settings first, then from the Embedded Signup app secret."""
+
+	def test_explicit_wa_settings_secret_wins(self):
+		with (
+			patch.object(webhook, "_wa_settings_secret", return_value="explicit"),
+			patch.object(webhook, "_signup_app_secret", return_value="signup") as signup,
+		):
+			self.assertEqual(webhook._read_webhook_secret(), "explicit")
+		signup.assert_not_called()
+
+	def test_signup_app_secret_is_used_when_no_explicit_secret(self):
+		with (
+			patch.object(webhook, "_wa_settings_secret", return_value=""),
+			patch.object(webhook, "_signup_app_secret", return_value="signup"),
+		):
+			self.assertEqual(webhook._read_webhook_secret(), "signup")
+
+	def test_no_secret_anywhere_stays_empty(self):
+		with (
+			patch.object(webhook, "_wa_settings_secret", return_value=""),
+			patch.object(webhook, "_signup_app_secret", return_value=""),
+		):
+			self.assertEqual(webhook._read_webhook_secret(), "")
+
+	def test_unreadable_signup_settings_do_not_break_verification(self):
+		with patch(
+			"frappe.utils.password.get_decrypted_password", side_effect=RuntimeError("no table")
+		):
+			self.assertEqual(webhook._signup_app_secret(), "")

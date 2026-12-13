@@ -176,21 +176,16 @@ def _active_conversation(inbox_name: str, source_id: str):
 	return frappe.get_doc("Nudg Conversation", name) if name else None
 
 
-def _publish_widget_message(conv, msg_dict: dict[str, Any]) -> None:
-	try:
-		frappe.publish_realtime(
-			f"nudg_widget:{conv.pubsub_token}",
-			_sanitize_message(msg_dict),
-			after_commit=True,
-		)
-	except Exception:
-		pass
-
-
-def _publish_inbox_update(inbox, conv, msg_dict: dict[str, Any]) -> None:
+def _inbox_recipients(inbox) -> list[str]:
+	"""Desk users who may see this inbox live: its members and its owner, nobody else."""
 	recipients = [row.user for row in (inbox.members or []) if row.user]
 	if inbox.owner and inbox.owner not in recipients:
 		recipients.append(inbox.owner)
+	return recipients
+
+
+def _publish_inbox_update(inbox, conv, msg_dict: dict[str, Any]) -> None:
+	recipients = _inbox_recipients(inbox)
 	payload = {
 		"channel": "web_widget",
 		"conversation": conv.name,
@@ -199,6 +194,17 @@ def _publish_inbox_update(inbox, conv, msg_dict: dict[str, Any]) -> None:
 		"message": _sanitize_message(msg_dict),
 	}
 	for user in recipients:
+		try:
+			frappe.publish_realtime("nudg_inbox", payload, user=user, after_commit=True)
+		except Exception:
+			pass
+
+
+def _publish_unread_reset(conv) -> None:
+	"""Tell the inbox's own users a thread was read. Never a site-wide broadcast."""
+	inbox = frappe.get_cached_doc("Nudg Inbox", conv.inbox)
+	payload = {"channel": "web_widget", "conversation": conv.name, "unread_count": 0}
+	for user in _inbox_recipients(inbox):
 		try:
 			frappe.publish_realtime("nudg_inbox", payload, user=user, after_commit=True)
 		except Exception:
@@ -392,7 +398,6 @@ def send_message(
 
 	msg_dict = _sanitize_message(msg_doc.as_dict())
 	_publish_inbox_update(inbox, conv, msg_dict)
-	_publish_widget_message(conv, msg_dict)
 
 	return {"message": msg_dict, "pubsub_token": conv.pubsub_token, "status": conv.status}
 
@@ -607,11 +612,7 @@ def get_widget_thread(conversation: str) -> dict[str, Any]:
 		conv.db_set("unread_count", 0)
 		if not getattr(getattr(frappe.local, "flags", None), "in_test", False):
 			frappe.db.commit()
-		frappe.publish_realtime(
-			"nudg_inbox",
-			{"channel": "web_widget", "conversation": conv.name, "unread_count": 0},
-			after_commit=True,
-		)
+		_publish_unread_reset(conv)
 	messages = frappe.get_list(
 		"Nudg Message",
 		filters={"conversation": conv.name},
@@ -691,7 +692,6 @@ def send_widget_reply(conversation: str, body: str) -> dict[str, Any]:
 	})
 
 	msg_dict = _sanitize_message(msg_doc.as_dict())
-	_publish_widget_message(conv, msg_dict)
 	_publish_inbox_update(inbox, conv, msg_dict)
 	return {"message": msg_dict}
 
@@ -704,13 +704,6 @@ def update_widget_conversation_status(conversation: str, status: str) -> dict[st
 	conv = frappe.get_doc("Nudg Conversation", conversation)
 	conv.check_permission("write")
 	conv.db_set("status", status)
-	try:
-		frappe.publish_realtime(
-			f"nudg_widget:{conv.pubsub_token}",
-			{"event": "status_changed", "status": status},
-		)
-	except Exception:
-		pass
 	return {"name": conv.name, "status": status}
 
 
